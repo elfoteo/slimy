@@ -79,9 +79,6 @@ struct Particle {
 
 /// One fish pose's palette grays resolved through the current hue.
 struct FishColors {
-    /// Whether the body gets a one-texel frame. The unexpanded fish sits
-    /// directly against its spikes instead.
-    body_outline: bool,
     outline: Color,
     body: Color,
     belly: Color,
@@ -91,9 +88,8 @@ struct FishColors {
 }
 
 impl FishColors {
-    fn new(grays: &FishGrays, hue: Hue, body_outline: bool) -> Self {
+    fn new(grays: &FishGrays, hue: Hue) -> Self {
         Self {
-            body_outline,
             outline: hue.tint(grays.outline),
             body: hue.tint(grays.body),
             belly: hue.tint(grays.belly),
@@ -347,7 +343,6 @@ impl Puffers {
                 }
                 TrapState::Warning { elapsed, .. } => {
                     let charge = (*elapsed / WARNING_TIME).clamp(0.0, 1.0);
-                    draw_warning(d, grid, cell, charge, hue);
                     draw_fish(
                         d,
                         grid,
@@ -360,17 +355,17 @@ impl Puffers {
                 TrapState::Inflating { elapsed } => {
                     let t = (*elapsed / INFLATE_TIME).clamp(0.0, 1.0);
                     let scale = CLOSED_SCALE + (1.0 - CLOSED_SCALE) * smooth(t);
-                    draw_inflated(d, grid, cell, scale, 65, hue);
+                    draw_inflated(d, grid, cell, scale, hue);
                 }
                 TrapState::Expanded { .. } => {
                     // The fully expanded body is sized to touch the 3x3 cell
                     // border, so keep it at full scale while held.
-                    draw_inflated(d, grid, cell, 1.0, 65, hue);
+                    draw_inflated(d, grid, cell, 1.0, hue);
                 }
                 TrapState::Deflating { elapsed, .. } => {
                     let t = (*elapsed / DEFLATE_TIME).clamp(0.0, 1.0);
                     let scale = 1.0 - (1.0 - CLOSED_SCALE) * smooth(t);
-                    draw_inflated(d, grid, cell, scale, 65, hue);
+                    draw_inflated(d, grid, cell, scale, hue);
                 }
                 TrapState::Closing {
                     elapsed,
@@ -382,13 +377,9 @@ impl Puffers {
                     let eased = smooth(t);
                     if *expanded {
                         let scale = *from + (CLOSED_SCALE - *from) * eased;
-                        let danger_alpha = (65.0 * (1.0 - eased)) as u8;
-                        draw_inflated(d, grid, cell, scale, danger_alpha, hue);
+                        draw_inflated(d, grid, cell, scale, hue);
                     } else {
                         let charge = *warning_charge * (1.0 - eased);
-                        if charge > 0.01 {
-                            draw_warning(d, grid, cell, charge, hue);
-                        }
                         let scale = *from + (1.0 - *from) * eased;
                         let grays = if charge > 0.0 {
                             &PALETTE.fish_warning
@@ -441,9 +432,10 @@ struct SpikeStyle {
     spread: f32,
 }
 
+/// Odd counts keep a centred spike on all four sides of the small fish.
 const SMALL_SPIKES: SpikeStyle = SpikeStyle {
     horizontal: 3,
-    vertical: 2,
+    vertical: 3,
     length: 2.0,
     thickness: 1.0,
     spread: 0.55,
@@ -509,88 +501,6 @@ impl PixelArt {
     }
 }
 
-fn draw_warning(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), charge: f32, hue: Hue) {
-    draw_danger_zone(
-        d,
-        grid,
-        cell,
-        (20.0 + 45.0 * charge) as u8,
-        (85.0 + 125.0 * charge) as u8,
-        hue,
-    );
-
-    let art = PixelArt::cell(grid, cell);
-    let (offset, size) = warning_box(charge);
-
-    draw_square_outline(
-        d,
-        &art,
-        offset,
-        offset,
-        size,
-        size,
-        1.0,
-        hue.tint_alpha(PALETTE.warning_box, 160),
-    );
-
-    let core = (((1.0 + 2.0 * charge) * 0.5).round() * 2.0).max(2.0);
-    let core_offset = (TILE_TEXTURE_SIZE - core) * 0.5;
-    art.rect(
-        d,
-        core_offset,
-        core_offset,
-        core,
-        core,
-        hue.tint_alpha(PALETTE.warning_core, 170),
-    );
-}
-
-/// Returns the top-left offset and size of the warning box in texels.
-///
-/// The box starts as a point at the centre of the cell and grows one texel in
-/// every direction per step, ending at the 16x16 cell borders. Keeping the size
-/// even means both margins stay exactly equal.
-fn warning_box(charge: f32) -> (f32, f32) {
-    let half = (charge.clamp(0.0, 1.0) * TILE_TEXTURE_SIZE * 0.5).round();
-    let size = half * 2.0;
-    let offset = TILE_TEXTURE_SIZE * 0.5 - half;
-    (offset, size)
-}
-
-fn draw_danger_zone(
-    d: &mut impl RaylibDraw,
-    grid: &Grid,
-    cell: (i32, i32),
-    fill_alpha: u8,
-    line_alpha: u8,
-    hue: Hue,
-) {
-    let art = PixelArt::area_3x3(grid, cell);
-    let size = TILE_TEXTURE_SIZE * 3.0;
-
-    if fill_alpha > 0 {
-        art.rect(
-            d,
-            0.0,
-            0.0,
-            size,
-            size,
-            hue.tint_alpha(PALETTE.danger_fill, fill_alpha),
-        );
-    }
-
-    draw_square_outline(
-        d,
-        &art,
-        0.0,
-        0.0,
-        size,
-        size,
-        1.0,
-        hue.tint_alpha(PALETTE.danger_line, line_alpha),
-    );
-}
-
 fn draw_fish(
     d: &mut impl RaylibDraw,
     grid: &Grid,
@@ -613,19 +523,13 @@ fn draw_fish(
     };
 
     // A square body fills the cell's vertical space instead of reserving room
-    // for a bob animation.
-    let colors = FishColors::new(grays, hue, false);
-    draw_puffer_sprite(d, &art, cx, cy, body, body, spikes, 1.0, 2.0, &colors);
+    // for a bob animation. The small fish has no body frame: its spikes sit
+    // directly against the body.
+    let colors = FishColors::new(grays, hue);
+    draw_puffer_sprite(d, &art, cx, cy, body, body, spikes, 1.0, &colors);
 }
 
-fn draw_inflated(
-    d: &mut impl RaylibDraw,
-    grid: &Grid,
-    cell: (i32, i32),
-    scale: f32,
-    danger_alpha: u8,
-    hue: Hue,
-) {
+fn draw_inflated(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), scale: f32, hue: Hue) {
     let art = PixelArt::area_3x3(grid, cell);
     let center = TILE_TEXTURE_SIZE * 1.5;
 
@@ -650,15 +554,8 @@ fn draw_inflated(
         body,
         spikes,
         1.0,
-        2.0,
-        &FishColors::new(&PALETTE.fish_expanded, hue, true),
+        &FishColors::new(&PALETTE.fish_expanded, hue),
     );
-
-    // Draw the hazard field on top of the fish so both the filled glow and the
-    // perimeter line stay visible once the body fills the whole 3x3 area. The
-    // fill matches the warning glow's peak alpha so it does not dim on the
-    // hand-off from warning to expanded.
-    draw_danger_zone(d, grid, cell, danger_alpha, danger_alpha, hue);
 }
 
 fn draw_puffer_sprite(
@@ -670,7 +567,6 @@ fn draw_puffer_sprite(
     body_h: f32,
     spikes: SpikeStyle,
     corner: f32,
-    outline_corner: f32,
     colors: &FishColors,
 ) {
     let body_w = body_w.max(4.0);
@@ -678,20 +574,6 @@ fn draw_puffer_sprite(
 
     draw_spikes(d, art, cx, cy, body_w, body_h, spikes, colors);
 
-    // The unexpanded fish sits directly against its spikes; a one-texel frame
-    // here reads as a dark rectangle instead of an outline.
-    if colors.body_outline {
-        draw_rounded_square(
-            d,
-            art,
-            cx - body_w * 0.5 - 1.0,
-            cy - body_h * 0.5 - 1.0,
-            body_w + 2.0,
-            body_h + 2.0,
-            outline_corner,
-            colors.outline,
-        );
-    }
     draw_rounded_square(
         d,
         art,
@@ -847,22 +729,6 @@ fn draw_rounded_square(
 
         art.rect(d, x + inset, y + ry, row_w, 1.0, color);
     }
-}
-
-fn draw_square_outline(
-    d: &mut impl RaylibDraw,
-    art: &PixelArt,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    thickness: f32,
-    color: Color,
-) {
-    art.rect(d, x, y, w, thickness, color);
-    art.rect(d, x, y + h - thickness, w, thickness, color);
-    art.rect(d, x, y, thickness, h, color);
-    art.rect(d, x + w - thickness, y, thickness, h, color);
 }
 
 fn spawn_warning_particles(
@@ -1166,29 +1032,6 @@ mod tests {
     }
 
     #[test]
-    fn warning_box_grows_evenly_from_center_to_borders() {
-        assert_eq!(warning_box(0.0), (8.0, 0.0));
-        assert_eq!(warning_box(1.0), (0.0, TILE_TEXTURE_SIZE));
-
-        let mut previous = None;
-        for charge in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let (offset, size) = warning_box(charge);
-
-            assert_eq!(size % 2.0, 0.0, "warning box must be even-sized");
-            assert_eq!(offset, offset.round(), "warning box must align to texels");
-            assert_eq!(
-                offset,
-                TILE_TEXTURE_SIZE - size - offset,
-                "warning box must have equal margins"
-            );
-            if let Some(previous) = previous {
-                assert_eq!(size, previous + 4.0, "warning box must grow evenly");
-            }
-            previous = Some(size);
-        }
-    }
-
-    #[test]
     fn expanded_puffer_spikes_fill_each_side() {
         let body = TILE_TEXTURE_SIZE * 3.0 - 2.0 * EXPANDED_SPIKE_LENGTH;
         let count = spike_count(body, EXPANDED_SPIKE_THICKNESS, EXPANDED_SPIKE_GAP);
@@ -1215,6 +1058,21 @@ mod tests {
         // Its spikes still close the remaining gap to the tile border.
         let spike_length = (TILE_TEXTURE_SIZE - IDLE_BODY_TEXELS) * 0.5;
         assert_eq!(spike_length, 2.0);
+    }
+
+    #[test]
+    fn idle_fish_has_center_lateral_spikes() {
+        // An odd count puts one spike at offset zero on the left and right.
+        assert_eq!(SMALL_SPIKES.horizontal, 3);
+        assert_eq!(SMALL_SPIKES.vertical, 3);
+
+        let offsets = spike_offsets(
+            IDLE_BODY_TEXELS * 0.5,
+            SMALL_SPIKES.vertical,
+            SMALL_SPIKES.spread,
+        );
+        assert_eq!(offsets.len(), 3);
+        assert!(offsets.iter().any(|offset| offset.abs() < 1e-6));
     }
 
     #[test]

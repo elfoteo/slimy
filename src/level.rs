@@ -6,10 +6,11 @@ use raylib::prelude::*;
 use crate::coins::Coins;
 use crate::effects::Effects;
 use crate::grates::{GrateFaces, Grates};
-use crate::grid::{CellType, Direction, Grid};
+use crate::grid::{CELL_SIZE, CellType, Direction, Grid};
 use crate::palette::Hue;
 use crate::puffer::Puffers;
 use crate::spikes::Spikes;
+use crate::{WINDOW_HEIGHT, WINDOW_WIDTH};
 
 /// Size of the face grid used to grow the polyomino.
 const FACE_WIDTH: usize = 6;
@@ -36,8 +37,28 @@ const FACE_DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const HUE_X_DEGREES: f32 = 29.0;
 const HUE_Y_DEGREES: f32 = 17.0;
 
+/// Half the camera view in world pixels. A slide starts with no look-ahead, so
+/// this is how far a player can see when they decide which way to go.
+const VIEW_HALF_WIDTH: f32 = WINDOW_WIDTH as f32 * 0.5;
+const VIEW_HALF_HEIGHT: f32 = WINDOW_HEIGHT as f32 * 0.5;
+
 type Point = (i32, i32);
 type Edge = (Point, Point);
+/// Slide impacts keyed by the landing cell and travel direction, with every
+/// stopping position that can produce them.
+type ImpactStarts = HashMap<(Point, Direction), Vec<Point>>;
+
+/// Whether an instantly lethal hazard cell is fully on screen when a slide
+/// begins at `from`.
+///
+/// The player cannot steer mid-slide, so pressing a direction is the only
+/// chance to notice a grate or a pufferfish centre before hitting it. Reserving
+/// half a cell of slack keeps the whole hazard tile inside the frame.
+fn hazard_visible(from: Point, hazard: Point) -> bool {
+    let dx = (hazard.0 - from.0).unsigned_abs() as f32 * CELL_SIZE;
+    let dy = (hazard.1 - from.1).unsigned_abs() as f32 * CELL_SIZE;
+    dx <= VIEW_HALF_WIDTH - CELL_SIZE * 0.5 && dy <= VIEW_HALF_HEIGHT - CELL_SIZE * 0.5
+}
 
 /// A generated level skeleton.
 ///
@@ -594,13 +615,14 @@ fn place_spikes(
 /// Grates use the same full-wall distribution as spikes: whole room sides and
 /// corridor walls are preferred, with individual wall cells filling the
 /// remaining budget. A face is only activated when a reachable slide can slam
-/// into it, so every grate is a real hazard rather than decoration.
+/// into it and every such slide starts with the wall already on screen, so no
+/// grate can kill a player who never got a chance to see it.
 fn place_grates(
     grid: &Grid,
     rooms: &[Room],
     corridor_walls: &[Vec<Point>],
     spawn: Point,
-    impacts: &HashSet<(Point, Direction)>,
+    impacts: &ImpactStarts,
     rng: &mut Rng,
     number: u32,
 ) -> HashMap<Point, GrateFaces> {
@@ -696,40 +718,36 @@ fn place_grates(
     placed
 }
 
-fn grate_candidate(
-    grid: &Grid,
-    cell: Point,
-    spawn: Point,
-    impacts: &HashSet<(Point, Direction)>,
-) -> bool {
+fn grate_candidate(grid: &Grid, cell: Point, spawn: Point, impacts: &ImpactStarts) -> bool {
     grid.cell(cell.0, cell.1)
         .is_some_and(|cell| cell.kind == CellType::Wall)
         && (cell.0 - spawn.0).abs() + (cell.1 - spawn.1).abs() > 2
         && !valid_faces(grid, cell, impacts).is_empty()
 }
 
-fn valid_faces(grid: &Grid, cell: Point, impacts: &HashSet<(Point, Direction)>) -> Vec<Direction> {
+fn valid_faces(grid: &Grid, cell: Point, impacts: &ImpactStarts) -> Vec<Direction> {
     Direction::ALL
         .into_iter()
         .filter(|&dir| face_is_hittable(grid, impacts, cell, dir))
         .collect()
 }
 
-/// Whether the player can actually slam into `face` of the wall at `cell`.
+/// Whether the player can slam into `face` of the wall at `cell` from a slide
+/// that already shows the wall on screen.
 ///
-/// The adjacent cell must be walkable, and some reachable slide must end there
-/// while travelling straight at the wall. A face that only borders a pocket or
-/// is merely passed sideways is never activated.
-fn face_is_hittable(
-    grid: &Grid,
-    impacts: &HashSet<(Point, Direction)>,
-    cell: Point,
-    face: Direction,
-) -> bool {
+/// The adjacent cell must be walkable, some reachable slide must end there
+/// while travelling straight at the wall, and every stopping position that can
+/// start such a slide must be able to see the whole wall tile. A face that only
+/// borders a pocket, or waits at the end of a longer stretch of corridor than
+/// the camera can show, is never activated.
+fn face_is_hittable(grid: &Grid, impacts: &ImpactStarts, cell: Point, face: Direction) -> bool {
     let (dx, dy) = face.delta();
     let target = (cell.0 + dx, cell.1 + dy);
 
-    grid.is_walkable(target.0, target.1) && impacts.contains(&(target, face.opposite()))
+    grid.is_walkable(target.0, target.1)
+        && impacts
+            .get(&(target, face.opposite()))
+            .is_some_and(|starts| starts.iter().all(|&from| hazard_visible(from, cell)))
 }
 
 /// Picks a uniformly random non-empty subset of the valid faces.
@@ -755,9 +773,16 @@ fn wanted_puffers(number: u32) -> usize {
 }
 
 /// Cells that can host a pufferfish: an empty 3x3 floor area with at least one
-/// cell the player can actually reach. Without the reachability check a puffer
-/// could sit in an interior pocket that no slide ever crosses.
-fn puffer_candidates(grid: &Grid, spawn: Point, reachable: &HashSet<Point>) -> Vec<Point> {
+/// cell the player can actually reach, and whose centre is visible from every
+/// slide that could carry the player onto it. Without the reachability check a
+/// puffer could sit in an interior pocket that no slide ever crosses; without
+/// the visibility check a long slide could end on an unseen fish.
+fn puffer_candidates(
+    grid: &Grid,
+    spawn: Point,
+    reachable: &HashSet<Point>,
+    starts_through: &HashMap<Point, Vec<Point>>,
+) -> Vec<Point> {
     let width = grid.width() as i32;
     let height = grid.height() as i32;
     let mut candidates = Vec::new();
@@ -772,8 +797,13 @@ fn puffer_candidates(grid: &Grid, spawn: Point, reachable: &HashSet<Point>) -> V
             let empty = (-1..=1).all(|dy| (-1..=1).all(|dx| grid.is_walkable(cx + dx, cy + dy)));
             let hittable =
                 (-1..=1).any(|dy| (-1..=1).any(|dx| reachable.contains(&(cx + dx, cy + dy))));
+            // A fish whose centre is never centred on cannot kill on contact;
+            // only slides that actually cross it need a clear view of it.
+            let telegraphed = starts_through
+                .get(&(cx, cy))
+                .is_none_or(|starts| starts.iter().all(|&from| hazard_visible(from, (cx, cy))));
 
-            if empty && hittable {
+            if empty && hittable && telegraphed {
                 candidates.push((cx, cy));
             }
         }
@@ -783,8 +813,10 @@ fn puffer_candidates(grid: &Grid, spawn: Point, reachable: &HashSet<Point>) -> V
 }
 
 /// Places pufferfish only in empty 3x3 floor areas the player can actually
-/// enter. A puffer whose danger zone is never crossed by a slide would be a
-/// decorative fish rather than a hazard. Placements that would cut off safe
+/// enter, whose centre is on screen before any slide reaches it. A puffer whose
+/// danger zone is never crossed by a slide would be a decorative fish rather
+/// than a hazard, and one at the end of a long unseen stretch would be an
+/// unavoidable death. Placements that would cut off safe
 /// exploration/collectibility (considering that puffer cells are deadly on
 /// contact) are rejected.
 fn place_puffers(
@@ -795,7 +827,8 @@ fn place_puffers(
     rng: &mut Rng,
     number: u32,
 ) -> usize {
-    let mut candidates = puffer_candidates(grid, spawn, reachable);
+    let starts_through = slide_starts_through(&slide_graph_with_grates(grid, spawn, grates));
+    let mut candidates = puffer_candidates(grid, spawn, reachable, &starts_through);
     candidates.sort_unstable();
     rng.shuffle(&mut candidates);
 
@@ -1688,10 +1721,11 @@ where
 }
 
 /// Every `(cell, direction)` pair where a reachable slide ends at `cell` while
-/// travelling in `direction`. A grate face can only be hit if its adjacent cell
-/// appears here with the matching approach direction.
-fn slide_impacts(grid: &Grid, spawn: Point) -> HashSet<(Point, Direction)> {
-    let mut impacts = HashSet::new();
+/// travelling in `direction`, together with all the cells such a slide can
+/// start from. A grate face can only be placed if all of those starts can see
+/// the wall it is mounted on.
+fn slide_impacts(grid: &Grid, spawn: Point) -> ImpactStarts {
+    let mut impacts: ImpactStarts = HashMap::new();
     let mut seen = HashSet::from([spawn]);
     let mut queue = VecDeque::from([spawn]);
 
@@ -1702,7 +1736,7 @@ fn slide_impacts(grid: &Grid, spawn: Point) -> HashSet<(Point, Direction)> {
                 continue;
             }
 
-            impacts.insert((target, direction));
+            impacts.entry((target, direction)).or_default().push(from);
             if seen.insert(target) {
                 queue.push_back(target);
             }
@@ -1710,6 +1744,27 @@ fn slide_impacts(grid: &Grid, spawn: Point) -> HashSet<(Point, Direction)> {
     }
 
     impacts
+}
+
+/// Maps every cell crossed by a safe slide to the stopping positions that can
+/// start that slide. Used to keep pufferfish centres off slides whose start is
+/// too far away to see them.
+fn slide_starts_through(
+    graph: &HashMap<Point, Vec<(Point, Vec<Point>)>>,
+) -> HashMap<Point, Vec<Point>> {
+    let mut through: HashMap<Point, Vec<Point>> = HashMap::new();
+
+    for (&from, edges) in graph {
+        through.entry(from).or_default().push(from);
+        for (to, passed) in edges {
+            through.entry(*to).or_default().push(from);
+            for &cell in passed {
+                through.entry(cell).or_default().push(from);
+            }
+        }
+    }
+
+    through
 }
 
 /// Every cell the player can occupy during a slide from the spawn, including
@@ -1819,15 +1874,22 @@ fn canonical_edge(a: Point, b: Point) -> Edge {
 }
 
 /// Carves the walkable cells into a grid.
+///
+/// Generated layouts always leave a solid margin on the left and top, but the
+/// extremal walkable cells sit right on the right/bottom boundary. One extra
+/// wall column and row give those boundary air cells a real wall neighbour, so
+/// the normal border pass draws their outline. Everything past that ring is
+/// painted with the same wall fill, which makes the masonry look infinite.
 fn build_grid(cells: &HashSet<Point>) -> Grid {
     let max_x = cells.iter().map(|point| point.0).max().unwrap_or(0);
     let max_y = cells.iter().map(|point| point.1).max().unwrap_or(0);
-    let width = (max_x + 1) as usize;
-    let height = (max_y + 1) as usize;
+    let width = (max_x + 2) as usize;
+    let height = (max_y + 2) as usize;
 
     let mut grid = Grid::filled(width, height, CellType::Wall, Vector2::new(0.0, 0.0));
 
     for &(x, y) in cells {
+        debug_assert!(x >= 1 && y >= 1, "layouts keep a left/top wall margin");
         grid.set(x, y, CellType::Air);
     }
 
@@ -1978,6 +2040,40 @@ mod tests {
             }
 
             assert_eq!(reached, layout.cells, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn grids_have_a_solid_ring_for_boundary_outlines() {
+        for seed in [1, 42, 0xDEAD_BEEF, u64::MAX] {
+            let mut rng = Rng::new(seed);
+            let layout = generate_layout(&mut rng, FACE_WIDTH, FACE_HEIGHT, FACES_PER_LEVEL);
+            let grid = build_grid(&layout.cells);
+            let w = grid.width() as i32;
+            let h = grid.height() as i32;
+            let kind = |x, y| grid.cell(x, y).map(|cell| cell.kind);
+
+            // All four drawn edges are solid so they blend into the wall-coloured
+            // clear without a seam.
+            for y in 0..h {
+                assert_eq!(kind(0, y), Some(CellType::Wall), "seed {seed}");
+                assert_eq!(kind(w - 1, y), Some(CellType::Wall), "seed {seed}");
+            }
+            for x in 0..w {
+                assert_eq!(kind(x, 0), Some(CellType::Wall), "seed {seed}");
+                assert_eq!(kind(x, h - 1), Some(CellType::Wall), "seed {seed}");
+            }
+
+            // Extremal air cells must still face a real wall tile, otherwise
+            // the border pass has nothing to draw their outline with.
+            assert!(
+                (0..h).any(|y| matches!(kind(w - 2, y), Some(CellType::Air))),
+                "seed {seed} has no air cell against the right wall ring"
+            );
+            assert!(
+                (0..w).any(|x| matches!(kind(x, h - 2), Some(CellType::Air))),
+                "seed {seed} has no air cell against the bottom wall ring"
+            );
         }
     }
 
@@ -2388,10 +2484,59 @@ mod tests {
                             level.grid.is_walkable(target.0, target.1),
                             "grate at {wall:?} face {face:?} borders a non-walkable cell for seed {seed}, level {number}"
                         );
+                        let starts = impacts.get(&(target, face.opposite())).unwrap_or_else(|| {
+                            panic!(
+                                "grate at {wall:?} face {face:?} cannot be hit by a reachable slide for seed {seed}, level {number}"
+                            )
+                        });
                         assert!(
-                            impacts.contains(&(target, face.opposite())),
-                            "grate at {wall:?} face {face:?} cannot be hit by a reachable slide for seed {seed}, level {number}"
+                            starts.iter().all(|&from| hazard_visible(from, wall)),
+                            "grate at {wall:?} face {face:?} can be hit from an unseen slide for seed {seed}, level {number}: {starts:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hazard_visibility_matches_the_camera_frame() {
+        let from = (10, 10);
+
+        assert!(hazard_visible(from, (15, 16))); // five across, six down
+        assert!(hazard_visible(from, (10, 16)));
+        assert!(!hazard_visible(from, (16, 10))); // six across is off screen
+        assert!(!hazard_visible(from, (10, 17))); // seven down is off screen
+        assert!(!hazard_visible(from, (4, 10)));
+    }
+
+    #[test]
+    fn puffer_centres_are_visible_from_every_slide_that_reaches_them() {
+        for seed in 0..16u64 {
+            for number in 1..=5 {
+                let level = cached_level(seed, number);
+                let starts_through = slide_starts_through(&slide_graph_with_grates(
+                    &level.grid,
+                    level.spawn,
+                    &level.grates,
+                ));
+
+                for y in 0..level.grid.height() as i32 {
+                    for x in 0..level.grid.width() as i32 {
+                        if !level
+                            .grid
+                            .cell(x, y)
+                            .is_some_and(|cell| cell.kind == CellType::Puffer)
+                        {
+                            continue;
+                        }
+
+                        if let Some(starts) = starts_through.get(&(x, y)) {
+                            assert!(
+                                starts.iter().all(|&from| hazard_visible(from, (x, y))),
+                                "puffer at ({x}, {y}) can be reached from an unseen slide for seed {seed}, level {number}: {starts:?}"
+                            );
+                        }
                     }
                 }
             }

@@ -2,65 +2,64 @@ use std::collections::HashMap;
 
 use raylib::prelude::*;
 
-use crate::grid::{CELL_SIZE, CellType, Direction, Grid, TILE_SCALE, TILE_TEXTURE_SIZE};
+use crate::grid::{CELL_SIZE, Direction, Grid, TILE_SCALE, TILE_TEXTURE_SIZE};
 use crate::palette::{Gray, Hue, PALETTE};
 
-/// A grate panel covers roughly one third of the wall cell, measured inward
-/// from the active face. Art is authored in the same 16x16 texel space as the
-/// other tiles.
-const GRATE_DEPTH_TEXELS: f32 = 6.0;
+/// A grate panel is half a wall cell deep: two 16x4 texel sections measured
+/// inward from the active face. Art is authored in the same 16x16 texel space
+/// as the other tiles.
+const GRATE_DEPTH_TEXELS: f32 = 8.0;
+const GRATE_SECTION_TEXELS: i32 = 4;
+const GRATE_HOLE_ROW_IN_SECTION: i32 = 2;
 
-/// Bars are two texels wide with a two texel gap. The pattern is anchored to
-/// world texels so it continues across adjacent wall cells instead of
-/// restarting in every cell.
-const GRATE_PATTERN_PERIOD: i32 = 4;
-const GRATE_PATTERN_OFFSET: i32 = 1;
-
-/// How far the base lip sits in front of the wall, so there is a dark recess
-/// between the lip and the back of the housing.
-const GRATE_BASE_LIFT_TEXELS: i32 = 1;
-
-/// Whether texel `u` along a grate face belongs to a vertical bar.
-///
-/// The coordinate is anchored to the cell's position in the world, so the
-/// cadence continues across neighbouring wall cells.
-fn bar_at(dir: Direction, cell: (i32, i32), u: i32) -> bool {
-    let along = match dir {
-        Direction::Up | Direction::Down => cell.0 * TILE_TEXTURE_SIZE as i32,
-        Direction::Left | Direction::Right => cell.1 * TILE_TEXTURE_SIZE as i32,
-    };
+/// Columns occupied by the three 2px holes in a 16px section. The coloured
+/// bars are `BBB..BB..BB..BBB`: 3px at each end and 2px between holes.
+fn grate_hole_at(u: i32) -> bool {
     matches!(
-        (along + u - GRATE_PATTERN_OFFSET).rem_euclid(GRATE_PATTERN_PERIOD),
-        0 | 1
+        u.rem_euclid(TILE_TEXTURE_SIZE as i32),
+        3 | 4 | 7 | 8 | 11 | 12
     )
 }
 
-/// Brightness of one texel on a grate face, or `None` for the dark gaps.
-///
-/// `v` is the distance inward from the opening, so `v == 0` is the tip of a
-/// vertical bar. The tip gets the shadow shade, giving the bars a vertical
-/// highlight instead of a second shaded column. The horizontal lip is shaded
-/// on its upper edge, so it reads as catching light from below.
-fn grate_texel_gray(
-    dir: Direction,
-    cell: (i32, i32),
-    u: i32,
-    v: i32,
-    base_top: i32,
-    base_bottom: i32,
-) -> Option<Gray> {
-    if v == base_top {
-        Some(PALETTE.grate_shadow)
-    } else if v == base_bottom {
-        Some(PALETTE.grate_light)
-    } else if bar_at(dir, cell, u) {
-        if v == 0 {
-            Some(PALETTE.grate_shadow)
-        } else {
-            Some(PALETTE.grate_light)
-        }
+/// Shade of the 4px section containing `v`, counted inward from the air.
+fn grate_section_gray(v: i32) -> Gray {
+    if v < GRATE_SECTION_TEXELS {
+        PALETTE.grate_light
     } else {
+        PALETTE.grate_shadow
+    }
+}
+
+/// Frame colour. A one-pixel bright outline wraps the dark section on all four
+/// sides; every other frame texel uses the shade of its own section.
+fn grate_frame_gray(v: i32, u: i32, ends: GrateFrameEnds, size: i32) -> Gray {
+    let dark_rows = (GRATE_SECTION_TEXELS..GRATE_DEPTH_TEXELS as i32).contains(&v);
+    let top_edge = v == GRATE_SECTION_TEXELS - 1;
+    let bottom_edge = v == GRATE_DEPTH_TEXELS as i32;
+    let side_edge =
+        dark_rows && ((!ends.joins_low && u == 0) || (!ends.joins_high && u == size - 1));
+
+    if top_edge || bottom_edge || side_edge {
+        PALETTE.wall_outline
+    } else {
+        grate_section_gray(v)
+    }
+}
+
+/// Brightness of one texel on a grate face, or `None` for a black hole.
+///
+/// `v` counts inward from the air-facing edge. The outer 4px section is the
+/// lighter shade and the inner 4px section is the darker one. Each section has
+/// its holes on the row two texels out, leaving two coloured rows outside it
+/// and one inside.
+fn grate_texel_gray(u: i32, v: i32) -> Option<Gray> {
+    let row = v % GRATE_SECTION_TEXELS;
+    let gray = grate_section_gray(v);
+
+    if row == GRATE_HOLE_ROW_IN_SECTION && grate_hole_at(u) {
         None
+    } else {
+        Some(gray)
     }
 }
 
@@ -186,8 +185,8 @@ impl Grates {
 
         for (&cell, grate) in &self.traps {
             let art = GrateArt::cell(grid, cell);
-            draw_cell_patterns(d, &art, grate.faces, cell, hue);
-            draw_grate_outlines(d, self, grid, &art, cell, grate.faces, hue);
+            draw_cell_patterns(d, &art, grate.faces, hue);
+            draw_grate_outlines(d, self, &art, cell, grate.faces, hue);
         }
     }
 
@@ -272,44 +271,30 @@ fn face_coords(dir: Direction, x: i32, y: i32) -> (i32, i32) {
     }
 }
 
-/// Draws the bars and base lip for every active face on one wall cell.
+/// Draws the two grate sections for every active face on one wall cell.
 ///
 /// Each texel is assigned to the nearest active face. On a wall corner this
-/// produces a diagonal miter: the two combs meet along a 45-degree seam and the
-/// base lip turns around the corner instead of drawing a cross or cutting the
-/// neighbouring face short.
-fn draw_cell_patterns(
-    d: &mut impl RaylibDraw,
-    art: &GrateArt,
-    faces: GrateFaces,
-    cell: (i32, i32),
-    hue: Hue,
-) {
+/// produces a diagonal miter: the two combs meet along a 45-degree seam instead
+/// of drawing a cross or cutting the neighbouring face short.
+fn draw_cell_patterns(d: &mut impl RaylibDraw, art: &GrateArt, faces: GrateFaces, hue: Hue) {
     let size = TILE_TEXTURE_SIZE as i32;
     let depth = GRATE_DEPTH_TEXELS as i32;
-    let base_top = depth - 2 - GRATE_BASE_LIFT_TEXELS;
-    let base_bottom = depth - 1 - GRATE_BASE_LIFT_TEXELS;
 
     for y in 0..size {
         for x in 0..size {
-            let mut nearest: Option<(Direction, i32, i32)> = None;
+            let mut nearest: Option<(i32, i32)> = None;
             for dir in faces.iter() {
                 let (u, v) = face_coords(dir, x, y);
-                if v < depth && nearest.map_or(true, |(_, _, best_v)| v < best_v) {
-                    nearest = Some((dir, u, v));
+                if v < depth && nearest.is_none_or(|(_, best_v)| v < best_v) {
+                    nearest = Some((u, v));
                 }
             }
 
-            let Some((dir, u, v)) = nearest else {
+            let Some((u, v)) = nearest else {
                 continue;
             };
 
-            // The bright lip and its shadowed underside sit slightly in
-            // front of the wall. Bars continue underneath it all the way to
-            // the inner edge.
-            let gray = grate_texel_gray(dir, cell, u, v, base_top, base_bottom);
-
-            if let Some(gray) = gray {
+            if let Some(gray) = grate_texel_gray(u, v) {
                 art.rect(d, x as f32, y as f32, 1.0, 1.0, hue.tint(gray));
             }
         }
@@ -333,65 +318,31 @@ fn joins_along_face(grates: &Grates, cell: (i32, i32), dir: Direction, low: bool
     grates.has_face((cell.0 + dx, cell.1 + dy), dir)
 }
 
-/// Whether the neighbouring cell along a face is open air rather than wall.
-fn air_along_face(grid: &Grid, cell: (i32, i32), dir: Direction, low: bool) -> bool {
-    let side = if low { -1 } else { 1 };
-    let (dx, dy) = along_face_offset(dir, side);
-    grid.cell(cell.0 + dx, cell.1 + dy)
-        .is_some_and(|neighbor| neighbor.kind == CellType::Air)
-}
-
-/// What lies beyond each end of a panel along its opening.
+/// Which ends of a panel are capped instead of joining the next wall cell.
 #[derive(Clone, Copy, Debug)]
 struct GrateFrameEnds {
     joins_low: bool,
     joins_high: bool,
-    air_low: bool,
-    air_high: bool,
 }
 
-/// Which outline step a texel of the frame uses: `Some(true)` is the bright
-/// outer step, `Some(false)` the grayer inner step.
-fn grate_frame_step(v: i32, u: i32, ends: GrateFrameEnds, depth: i32, size: i32) -> Option<bool> {
-    if v > depth + 1 {
-        return None;
+/// Whether a texel lies on the two-pixel frame around a grate housing.
+///
+/// The frame keeps the simple edge test: the first two rows and last two rows
+/// of the panel, plus the two end columns when they are not joined. Its colour
+/// comes from the section it borders, so no separate outline shade is needed.
+fn grate_frame_at(v: i32, u: i32, ends: GrateFrameEnds, depth: i32, size: i32) -> bool {
+    if v > depth {
+        return false;
     }
 
-    let low_cap = !ends.joins_low;
-    let high_cap = !ends.joins_high;
-    let low_miter = low_cap && !ends.air_low;
-    let high_miter = high_cap && !ends.air_high;
-    let outer_v = v == 0 || v == depth;
-    let inner_v = v == 1 || v == depth + 1;
-    let outer_low = low_cap && u == 0;
-    let inner_low = low_cap && u == 1;
-    let outer_high = high_cap && u == size - 1;
-    let inner_high = high_cap && u == size - 2;
+    let along_edges = v <= 1 || v == GRATE_SECTION_TEXELS - 1 || v == depth;
+    let capped_low = !ends.joins_low && (u == 0 || u == 1);
+    let capped_high = !ends.joins_high && (u == size - 1 || u == size - 2);
 
-    if !outer_v && !outer_low && !outer_high {
-        return if inner_v || inner_low || inner_high {
-            Some(false)
-        } else {
-            None
-        };
-    }
-
-    // A cap against another wall is a diagonal corner of the recess: only the
-    // tip stays bright and the grey band turns around it. A cap against open
-    // air is a convex wall corner, so the bright outer L continues instead.
-    if outer_v && ((low_miter && u == 1) || (high_miter && u == size - 2)) {
-        return Some(false);
-    }
-    if ((low_miter && u == 0) || (high_miter && u == size - 1))
-        && (v == 1 || v == depth - 1 || v == depth + 1)
-    {
-        return Some(false);
-    }
-
-    Some(true)
+    along_edges || capped_low || capped_high
 }
 
-/// Draws the two-step wall outline around each grate housing.
+/// Draws the frame around each grate housing in the section's own colour.
 ///
 /// Texels are assigned to the nearest active face, the same way the bars are,
 /// so two grates on one wall cell miter cleanly instead of drawing a cross.
@@ -399,7 +350,6 @@ fn grate_frame_step(v: i32, u: i32, ends: GrateFrameEnds, depth: i32, size: i32)
 fn draw_grate_outlines(
     d: &mut impl RaylibDraw,
     grates: &Grates,
-    grid: &Grid,
     art: &GrateArt,
     cell: (i32, i32),
     faces: GrateFaces,
@@ -407,8 +357,6 @@ fn draw_grate_outlines(
 ) {
     let size = TILE_TEXTURE_SIZE as i32;
     let depth = GRATE_DEPTH_TEXELS as i32;
-    let outer = hue.tint(PALETTE.wall_outline);
-    let inner = hue.tint(PALETTE.wall_outline_inner);
 
     let panel_sides: Vec<(Direction, GrateFrameEnds)> = faces
         .iter()
@@ -418,8 +366,6 @@ fn draw_grate_outlines(
                 GrateFrameEnds {
                     joins_low: joins_along_face(grates, cell, dir, true),
                     joins_high: joins_along_face(grates, cell, dir, false),
-                    air_low: air_along_face(grid, cell, dir, true),
-                    air_high: air_along_face(grid, cell, dir, false),
                 },
             )
         })
@@ -438,9 +384,9 @@ fn draw_grate_outlines(
             let Some((v, ends, u)) = nearest else {
                 continue;
             };
-            let Some(is_outer) = grate_frame_step(v, u, ends, depth, size) else {
+            if !grate_frame_at(v, u, ends, depth, size) {
                 continue;
-            };
+            }
 
             art.rect(
                 d,
@@ -448,7 +394,7 @@ fn draw_grate_outlines(
                 y as f32,
                 1.0,
                 1.0,
-                if is_outer { outer } else { inner },
+                hue.tint(grate_frame_gray(v, u, ends, size)),
             );
         }
     }
@@ -508,12 +454,10 @@ mod tests {
         Grates::new(HashMap::from([((3, 3), mask)]), 1)
     }
 
-    fn ends(joins_low: bool, joins_high: bool, air_low: bool, air_high: bool) -> GrateFrameEnds {
+    fn ends(joins_low: bool, joins_high: bool) -> GrateFrameEnds {
         GrateFrameEnds {
             joins_low,
             joins_high,
-            air_low,
-            air_high,
         }
     }
 
@@ -571,85 +515,93 @@ mod tests {
     }
 
     #[test]
-    fn grate_pattern_keeps_its_cadence_across_cells() {
-        // The two-texel bar ending at u=14 in one cell, then the gap across
-        // the cell boundary, must continue the same cadence rather than
-        // restarting with a cell-sized gap or a doubled bar.
-        let bars = [
-            bar_at(Direction::Up, (0, 0), 13),
-            bar_at(Direction::Up, (0, 0), 14),
-            bar_at(Direction::Up, (0, 0), 15),
-            bar_at(Direction::Up, (1, 0), 0),
-            bar_at(Direction::Up, (1, 0), 1),
-            bar_at(Direction::Up, (1, 0), 2),
-        ];
+    fn grate_sections_have_three_centered_holes() {
+        assert_eq!(GRATE_DEPTH_TEXELS, 8.0);
+        assert_eq!(PALETTE.grate_shadow, 150);
+        assert_eq!(PALETTE.grate_light, 240);
 
-        assert_eq!(bars, [true, true, false, false, true, true]);
+        // BBB..BB..BB..BBB: three 2px holes with 3px end bars and 2px gaps.
+        let holes = [3, 4, 7, 8, 11, 12];
+        for u in 0..TILE_TEXTURE_SIZE as i32 {
+            assert_eq!(grate_hole_at(u), holes.contains(&u), "u={u}");
+        }
 
-        // Vertical faces use the cell's y coordinate for the same cadence.
-        assert!(bar_at(Direction::Left, (0, 1), 1));
+        for v in 0..GRATE_DEPTH_TEXELS as i32 {
+            let section_gray = if v < GRATE_SECTION_TEXELS {
+                PALETTE.grate_light
+            } else {
+                PALETTE.grate_shadow
+            };
+            let is_hole_row = v % GRATE_SECTION_TEXELS == GRATE_HOLE_ROW_IN_SECTION;
+
+            // u=0 is a bar, so it is coloured on every row.
+            assert_eq!(grate_texel_gray(0, v), Some(section_gray));
+            // u=3 is a hole: black only on the row two texels out.
+            let expected = if is_hole_row {
+                None
+            } else {
+                Some(section_gray)
+            };
+            assert_eq!(grate_texel_gray(3, v), expected, "v={v}");
+        }
     }
 
     #[test]
-    fn grate_frame_uses_two_steps_around_the_housing() {
+    fn grate_frame_follows_the_section_it_borders() {
         let depth = GRATE_DEPTH_TEXELS as i32;
         let size = TILE_TEXTURE_SIZE as i32;
-        let joined = ends(true, true, false, false);
+        let joined = ends(true, true);
 
-        assert_eq!(grate_frame_step(0, 8, joined, depth, size), Some(true));
-        assert_eq!(grate_frame_step(1, 8, joined, depth, size), Some(false));
-        assert_eq!(grate_frame_step(depth, 8, joined, depth, size), Some(true));
-        assert_eq!(
-            grate_frame_step(depth + 1, 8, joined, depth, size),
-            Some(false)
-        );
-        assert_eq!(grate_frame_step(2, 8, joined, depth, size), None);
-        assert_eq!(grate_frame_step(depth + 2, 8, joined, depth, size), None);
+        assert!(grate_frame_at(0, 8, joined, depth, size));
+        assert!(grate_frame_at(1, 8, joined, depth, size));
+        assert!(grate_frame_at(
+            GRATE_SECTION_TEXELS - 1,
+            8,
+            joined,
+            depth,
+            size
+        ));
+        assert!(grate_frame_at(depth, 8, joined, depth, size));
+        assert!(!grate_frame_at(depth + 1, 8, joined, depth, size));
+        assert!(!grate_frame_at(2, 8, joined, depth, size));
+        assert!(!grate_frame_at(depth + 2, 8, joined, depth, size));
 
-        let wall_low = ends(false, true, false, false);
-        assert_eq!(grate_frame_step(2, 0, wall_low, depth, size), Some(true));
-        assert_eq!(grate_frame_step(2, 1, wall_low, depth, size), Some(false));
-        assert_eq!(grate_frame_step(2, 0, joined, depth, size), None);
-        let wall_high = ends(true, false, false, false);
-        assert_eq!(
-            grate_frame_step(2, size - 1, wall_high, depth, size),
-            Some(true)
-        );
+        // Caps cover two columns, but only when the panel does not join.
+        assert!(grate_frame_at(2, 0, ends(false, true), depth, size));
+        assert!(grate_frame_at(2, 1, ends(false, true), depth, size));
+        assert!(!grate_frame_at(2, 0, joined, depth, size));
+        assert!(grate_frame_at(2, size - 1, ends(true, false), depth, size));
+        assert!(grate_frame_at(2, size - 2, ends(true, false), depth, size));
+        assert!(!grate_frame_at(2, size - 1, joined, depth, size));
 
-        // A cap against another wall is a diagonal corner: only the tip stays
-        // bright and the grey band turns around it.
-        assert_eq!(grate_frame_step(0, 0, wall_low, depth, size), Some(true));
-        assert_eq!(grate_frame_step(0, 1, wall_low, depth, size), Some(false));
-        assert_eq!(grate_frame_step(1, 0, wall_low, depth, size), Some(false));
+        // A 1px bright outline wraps all four sides of the dark section.
+        assert_eq!(grate_frame_gray(0, 8, joined, size), PALETTE.grate_light);
         assert_eq!(
-            grate_frame_step(depth, 0, wall_low, depth, size),
-            Some(true)
+            grate_frame_gray(GRATE_SECTION_TEXELS - 1, 8, joined, size),
+            PALETTE.wall_outline
         );
         assert_eq!(
-            grate_frame_step(depth, 1, wall_low, depth, size),
-            Some(false)
-        );
-        assert_eq!(
-            grate_frame_step(depth - 1, 0, wall_low, depth, size),
-            Some(false)
-        );
-        assert_eq!(
-            grate_frame_step(depth + 1, 0, wall_low, depth, size),
-            Some(false)
+            grate_frame_gray(depth, 8, joined, size),
+            PALETTE.wall_outline
         );
 
-        // A cap against open air keeps the convex wall outline's bright L.
-        let air_low = ends(false, true, true, false);
-        assert_eq!(grate_frame_step(0, 1, air_low, depth, size), Some(true));
-        assert_eq!(grate_frame_step(1, 0, air_low, depth, size), Some(true));
-        let air_high = ends(true, false, false, true);
+        let low_cap = ends(false, true);
         assert_eq!(
-            grate_frame_step(0, size - 2, air_high, depth, size),
-            Some(true)
+            grate_frame_gray(GRATE_SECTION_TEXELS, 0, low_cap, size),
+            PALETTE.wall_outline
         );
         assert_eq!(
-            grate_frame_step(1, size - 1, air_high, depth, size),
-            Some(true)
+            grate_frame_gray(GRATE_SECTION_TEXELS, 1, low_cap, size),
+            PALETTE.grate_shadow
+        );
+        assert_eq!(
+            grate_frame_gray(GRATE_SECTION_TEXELS, 0, joined, size),
+            PALETTE.grate_shadow
+        );
+        let high_cap = ends(true, false);
+        assert_eq!(
+            grate_frame_gray(GRATE_DEPTH_TEXELS as i32 - 1, size - 1, high_cap, size),
+            PALETTE.wall_outline
         );
     }
 

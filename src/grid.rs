@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::ops::RangeInclusive;
 
 use raylib::prelude::*;
 
@@ -161,7 +162,10 @@ pub const TILE_SCALE: f32 = CELL_SIZE / TILE_TEXTURE_SIZE;
 const AIR_BORDER_STEP_TEXELS: f32 = 1.0;
 
 /// Fixed wall fill. Everything else, including wall outlines, follows the hue.
-const WALL_COLOR: Color = Color::new(80, 86, 108, 255);
+///
+/// The region beyond the level grid is painted with this same colour, so the
+/// masonry appears to continue forever without drawing any more tiles.
+pub const WALL_COLOR: Color = Color::new(80, 86, 108, 255);
 
 /// Read-only view of one cell and its orthogonal neighbours.
 ///
@@ -212,23 +216,6 @@ impl<'a> TileContext<'a> {
             ),
             color,
         );
-    }
-
-    /// Draws an outlined square whose position/size are in texture coordinates.
-    fn square_outline(
-        &self,
-        d: &mut impl RaylibDraw,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        thickness: f32,
-        color: Color,
-    ) {
-        self.fill(d, x, y, w, thickness, color);
-        self.fill(d, x, y + h - thickness, w, thickness, color);
-        self.fill(d, x, y, thickness, h, color);
-        self.fill(d, x + w - thickness, y, thickness, h, color);
     }
 }
 
@@ -409,19 +396,8 @@ impl SpikeTile {
 
 impl PufferTile {
     pub fn draw(d: &mut impl RaylibDraw, ctx: &TileContext, hue: Hue) {
-        ctx.fill(
-            d,
-            0.0,
-            0.0,
-            TILE_TEXTURE_SIZE,
-            TILE_TEXTURE_SIZE,
-            hue.tint(PALETTE.puffer_floor),
-        );
-
-        // The puffer tile reads as damp floor even before the animated fish is
-        // drawn on top of it. A square marker matches the pixel-art fish.
-        let color = hue.tint_alpha(PALETTE.puffer_floor_marker, 190);
-        ctx.square_outline(d, 4.0, 4.0, 8.0, 8.0, 1.0, color);
+        // The hazard is announced by the fish itself, not by a different floor.
+        AirTile::draw(d, ctx, hue);
     }
 }
 
@@ -720,14 +696,17 @@ impl Grid {
         }
     }
 
-    /// Draws the level grid by delegating each cell to its tile's draw logic.
-    pub fn draw(&self, d: &mut impl RaylibDraw, hue: Hue) {
-        for y in 0..self.height as i32 {
-            for x in 0..self.width as i32 {
-                let Some(cell) = self.cell(x, y) else {
-                    continue;
-                };
+    /// Draws only the cells that can touch `view`. Everything farther away is
+    /// covered by the wall-coloured clear, so there is no need to issue draw
+    /// calls for the thousands of off-screen tiles every frame.
+    pub fn draw(&self, d: &mut impl RaylibDraw, hue: Hue, view: Rectangle) {
+        let xs = visible_cell_bounds(view.x, view.x + view.width, self.origin.x, self.width);
+        let ys = visible_cell_bounds(view.y, view.y + view.height, self.origin.y, self.height);
 
+        for y in ys {
+            for x in xs.clone() {
+                // The ranges are clamped to the grid, so indexing is in bounds.
+                let cell = &self.cells[y as usize * self.width + x as usize];
                 let left = self.origin.x + x as f32 * CELL_SIZE;
                 let top = self.origin.y + y as f32 * CELL_SIZE;
                 let ctx = TileContext {
@@ -742,6 +721,16 @@ impl Grid {
     }
 }
 
+/// Cell indices whose tiles can touch the world-space span `min..max`.
+///
+/// The extra cell of padding keeps outlines and any art that reaches slightly
+/// past a tile's own bounds in the draw list even at the screen edge.
+fn visible_cell_bounds(min: f32, max: f32, origin: f32, count: usize) -> RangeInclusive<i32> {
+    let first = ((min - CELL_SIZE - origin) / CELL_SIZE).floor() as i32;
+    let last = ((max + CELL_SIZE - origin) / CELL_SIZE).floor() as i32;
+    first.max(0)..=last.min(count as i32 - 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +743,20 @@ mod tests {
 
         let distances = grid.distances_from((1, 1));
         assert!(distances.len() > 1);
+    }
+
+    #[test]
+    fn visible_cell_bounds_culls_without_gaps() {
+        // One cell of margin on each side of the view, clamped to the grid.
+        assert_eq!(
+            visible_cell_bounds(3.0 * CELL_SIZE, 6.0 * CELL_SIZE, 0.0, 10),
+            2..=7
+        );
+        // A view fully outside the grid produces an empty range in both ways.
+        assert!(visible_cell_bounds(-100.0, -50.0, 0.0, 10).is_empty());
+        assert!(visible_cell_bounds(1000.0, 1100.0, 0.0, 10).is_empty());
+        // The grid's pixel origin is accounted for.
+        assert_eq!(visible_cell_bounds(50.0, 82.0, 18.0, 10), 0..=3);
     }
 
     #[test]

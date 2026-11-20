@@ -12,14 +12,14 @@ mod spikes;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camera::FollowCamera;
-use grid::Direction;
+use grid::{Direction, WALL_COLOR};
 use level::Level;
 use palette::PALETTE;
 use player::Player;
 use raylib::prelude::*;
 
-const WINDOW_WIDTH: i32 = 368;
-const WINDOW_HEIGHT: i32 = 448;
+pub const WINDOW_WIDTH: i32 = 368;
+pub const WINDOW_HEIGHT: i32 = 448;
 
 /// How long the game pauses after a fatal hazard before restarting the level.
 const DEATH_PAUSE: f32 = 1.0;
@@ -120,12 +120,17 @@ fn main() {
             Some((from, to, progress)) => level.hue_at(from).lerp(level.hue_at(to), progress),
             None => level.hue_at(player.cell()),
         };
-        d.clear_background(hue.tint(PALETTE.background));
+        // Past the grid the masonry simply keeps going: the same fixed wall
+        // fill is used for the clear and for the boundary wall ring drawn
+        // below, so the two meet without a seam.
+        d.clear_background(WALL_COLOR);
 
-        let view = camera.camera(Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32));
+        let screen = Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32);
+        let view = camera.view_rect(screen);
+        let cam = camera.camera(screen);
         {
-            let mut mode = d.begin_mode2D(view);
-            level.grid.draw(&mut mode, hue);
+            let mut mode = d.begin_mode2D(cam);
+            level.grid.draw(&mut mode, hue, view);
             level.coins.draw(&mut mode, &level.grid, time, hue);
             player.draw(&mut mode, hue);
             level.spikes.draw(&mut mode, &level.grid, time, hue);

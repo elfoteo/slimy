@@ -1,0 +1,15 @@
+# Cargo build output
+/target/
+
+# Rust tooling
+*.profraw
+/perf/
+
+# Editor and OS files
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

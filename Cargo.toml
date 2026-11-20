@@ -1,0 +1,12 @@
+[package]
+name = "dotm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+raylib = "6.0"
+
+# The suite generates a lot of procedural levels. Optimizing the test build
+# cuts its runtime dramatically while keeping debug assertions enabled.
+[profile.test]
+opt-level = 2

@@ -1,0 +1,158 @@
+use raylib::prelude::*;
+
+use crate::grid::TILE_SCALE;
+use crate::palette::{Gray, Hue, PALETTE};
+
+/// Number of texel-sized motes in one lethal-hit burst.
+const BURST_PARTICLES: usize = 28;
+
+/// Drag applied to all transient particles.
+const PARTICLE_DRAG: f32 = 3.0;
+
+/// One shared, pixel-art particle system for every lethal hazard.
+///
+/// Puffers, spikes, and grates all spawn the same burst when they kill the
+/// player. There is deliberately no expanding square or ring: the effect is
+/// just square motes that fly outward and fade, using the same texel grid as
+/// the rest of the art. Their brightness comes from the central palette and
+/// their colour from the current hue.
+pub struct Effects {
+    particles: Vec<Particle>,
+    rng: Sparks,
+}
+
+struct Particle {
+    pos: Vector2,
+    vel: Vector2,
+    life: f32,
+    max_life: f32,
+    gray: Gray,
+    size: f32,
+}
+
+impl Effects {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            particles: Vec::new(),
+            rng: Sparks::new(seed),
+        }
+    }
+
+    /// Spawns the unified lethal-hit burst at a world-space position.
+    pub fn burst(&mut self, pos: Vector2) {
+        for i in 0..BURST_PARTICLES {
+            let angle = self.rng.range(0.0, std::f32::consts::TAU);
+            let speed = self.rng.range(30.0, 170.0);
+            let life = self.rng.range(0.3, 0.8);
+            let gray = match i % 3 {
+                0 => PALETTE.burst_light,
+                1 => PALETTE.burst_mid,
+                _ => PALETTE.burst_dark,
+            };
+
+            let size = self.rng.range(1.0, 3.0);
+            self.spawn(
+                pos,
+                Vector2::new(angle.cos() * speed, angle.sin() * speed),
+                life,
+                gray,
+                size,
+            );
+        }
+    }
+
+    /// Adds one mote to the shared particle list.
+    pub fn spawn(&mut self, pos: Vector2, vel: Vector2, life: f32, gray: Gray, size: f32) {
+        self.particles.push(Particle {
+            pos,
+            vel,
+            life,
+            max_life: life,
+            gray,
+            size,
+        });
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        let drag = (-PARTICLE_DRAG * dt).exp();
+
+        for particle in &mut self.particles {
+            particle.life -= dt;
+            particle.pos += particle.vel * dt;
+            particle.vel *= drag;
+        }
+        self.particles.retain(|particle| particle.life > 0.0);
+    }
+
+    pub fn draw(&self, d: &mut impl RaylibDraw, hue: Hue) {
+        for particle in &self.particles {
+            let t = (particle.life / particle.max_life).clamp(0.0, 1.0);
+            let alpha = (255.0 * t) as u8;
+            let size = (particle.size * (0.35 + 0.65 * t) * TILE_SCALE)
+                .round()
+                .max(1.0);
+
+            d.draw_rectangle_rec(
+                Rectangle::new(particle.pos.x.round(), particle.pos.y.round(), size, size),
+                hue.tint_alpha(particle.gray, alpha),
+            );
+        }
+    }
+}
+
+/// Small deterministic RNG shared by all transient visual effects.
+pub struct Sparks {
+    state: u64,
+}
+
+impl Sparks {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn unit(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    pub fn range(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.unit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_only_creates_pixel_motes() {
+        let mut effects = Effects::new(1);
+        effects.burst(Vector2::new(10.0, 20.0));
+
+        assert_eq!(effects.particles.len(), BURST_PARTICLES);
+        assert!(
+            effects
+                .particles
+                .iter()
+                .all(|particle| particle.size >= 1.0)
+        );
+    }
+
+    #[test]
+    fn motes_eventually_expire() {
+        let mut effects = Effects::new(1);
+        effects.burst(Vector2::ZERO);
+
+        for _ in 0..100 {
+            effects.update(0.05);
+        }
+        assert!(effects.particles.is_empty());
+    }
+}

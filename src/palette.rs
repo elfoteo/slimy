@@ -30,7 +30,10 @@ pub struct Palette {
     /// Inner step of the same outline, kept grayer for depth.
     pub wall_outline_inner: Gray,
     pub player: Gray,
-    pub coin: Gray,
+    /// Bright upper half of a coin gem.
+    pub gem_light: Gray,
+    /// Shaded lower half of a coin gem.
+    pub gem_shadow: Gray,
     pub hud_score: Gray,
     pub hud_info: Gray,
     pub hud_seed: Gray,
@@ -56,7 +59,8 @@ pub const PALETTE: Palette = Palette {
     wall_outline: 255,
     wall_outline_inner: 150,
     player: 255,
-    coin: 235,
+    gem_light: 250,
+    gem_shadow: 145,
     hud_score: 235,
     hud_info: 200,
     hud_seed: 130,

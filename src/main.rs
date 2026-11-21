@@ -12,6 +12,7 @@ mod spikes;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camera::FollowCamera;
+use coins::HUD_COIN_WIDTH;
 use grid::{Direction, WALL_COLOR};
 use level::Level;
 use palette::PALETTE;
@@ -23,6 +24,11 @@ pub const WINDOW_HEIGHT: i32 = 448;
 
 /// How long the game pauses after a fatal hazard before restarting the level.
 const DEATH_PAUSE: f32 = 1.0;
+
+/// Default-font sizes for the three HUD labels.
+const HUD_SCORE_FONT: i32 = 20;
+const HUD_INFO_FONT: i32 = 14;
+const HUD_SEED_FONT: i32 = 12;
 
 fn main() {
     let (mut rl, thread) = raylib::init()
@@ -110,6 +116,8 @@ fn main() {
             }
         }
 
+        let level_text = format!("LEVEL {}", level.number);
+        let coin_x = 10 + rl.measure_text(&level_text, HUD_INFO_FONT) + 10;
         let time = rl.get_time() as f32;
         let mut d = rl.begin_drawing(&thread);
 
@@ -142,22 +150,30 @@ fn main() {
         d.draw_text(
             &format!("SCORE {score}"),
             10,
-            8,
-            18,
+            6,
+            HUD_SCORE_FONT,
             hue.tint(PALETTE.hud_score),
         );
         d.draw_text(
-            &format!("LEVEL {}   COINS {}", level.number, level.coins.remaining()),
+            &level_text,
             10,
-            28,
-            12,
+            29,
+            HUD_INFO_FONT,
+            hue.tint(PALETTE.hud_info),
+        );
+        level.coins.draw_hud(&mut d, coin_x, 26, time, hue);
+        d.draw_text(
+            &format!("{}/{}", level.coins.collected(), level.coins.total()),
+            coin_x + HUD_COIN_WIDTH + 4,
+            29,
+            HUD_INFO_FONT,
             hue.tint(PALETTE.hud_info),
         );
         d.draw_text(
             &format!("SEED {:08X}  [R] REROLL", run_seed as u32),
             10,
-            WINDOW_HEIGHT - 18,
-            10,
+            WINDOW_HEIGHT - 20,
+            HUD_SEED_FONT,
             hue.tint(PALETTE.hud_seed),
         );
     }

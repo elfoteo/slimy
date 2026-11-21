@@ -12,19 +12,31 @@ const GEM_HALF_STEPS: i32 = 4;
 const GEM_HALF_WIDTH: i32 = 4;
 /// Texel column the gem is centred on.
 const GEM_CENTER: i32 = (TILE_TEXTURE_SIZE * 0.5) as i32;
+/// First texel row occupied by the gem.
+const GEM_TOP: i32 = GEM_CENTER - GEM_HALF_STEPS - 1;
+/// First texel column occupied by the gem.
+const GEM_LEFT: i32 = GEM_CENTER - GEM_HALF_WIDTH;
+/// Integer pixel scale for the enlarged HUD coin, so it stays crisp.
+const HUD_COIN_SCALE: f32 = 2.0;
+/// Width of the HUD coin in screen pixels.
+pub const HUD_COIN_WIDTH: i32 = (GEM_HALF_WIDTH * 2 + 1) * HUD_COIN_SCALE as i32;
 
 /// A sparse set of coins living on grid cells. Coins sit on top of air tiles
 /// rather than being part of the terrain, so collecting one only removes it
 /// from this layer.
 pub struct Coins {
     cells: HashSet<(i32, i32)>,
+    /// Number of coins the level started with, kept for the HUD counter.
+    total: usize,
 }
 
-/// Texel-space origin of one cell's sprite, used to keep gem art snapped to the
-/// same 16x16 grid as the walls and hazards.
+/// Texel-space origin and pixel scale of one sprite, used to keep gem art
+/// snapped to the same 16x16 grid as the walls and hazards. The HUD reuses the
+/// same texel pattern at a larger scale.
 struct Sprite {
     left: f32,
     top: f32,
+    scale: f32,
 }
 
 impl Sprite {
@@ -34,17 +46,28 @@ impl Sprite {
         Self {
             left: center.x - half,
             top: center.y - half,
+            scale: TILE_SCALE,
         }
     }
 
-    /// Fills a whole number of texture pixels, upscaled by [`TILE_SCALE`].
+    /// Positions the gem by its visible top-left corner, hiding the empty
+    /// texels around the sprite pattern from callers.
+    fn hud(x: i32, y: i32, scale: f32) -> Self {
+        Self {
+            left: x as f32 - GEM_LEFT as f32 * scale,
+            top: y as f32 - GEM_TOP as f32 * scale,
+            scale,
+        }
+    }
+
+    /// Fills a whole number of texture pixels, upscaled by this sprite's scale.
     fn rect(&self, d: &mut impl RaylibDraw, x: i32, y: i32, w: i32, color: Color) {
         d.draw_rectangle_rec(
             Rectangle::new(
-                self.left + x as f32 * TILE_SCALE,
-                self.top + y as f32 * TILE_SCALE,
-                w as f32 * TILE_SCALE,
-                TILE_SCALE,
+                self.left + x as f32 * self.scale,
+                self.top + y as f32 * self.scale,
+                w as f32 * self.scale,
+                self.scale,
             ),
             color,
         );
@@ -57,6 +80,16 @@ impl Sprite {
 /// out to exactly `half_width` on its final row.
 fn gem_row_extent(row: i32, half_steps: i32, half_width: i32) -> i32 {
     (half_width * row + half_steps / 2) / half_steps
+}
+
+/// Gem width for the shared coin pulse. World coins and the HUD coin both draw
+/// through `draw_gem` with this quantised width, so their animation matches.
+fn pulse_half_width(phase: f32) -> i32 {
+    if phase.sin() > 0.0 {
+        GEM_HALF_WIDTH
+    } else {
+        GEM_HALF_WIDTH - 1
+    }
 }
 
 /// Draws one triangular half of a gem. `from_apex` tapers from a point to the
@@ -83,35 +116,30 @@ fn draw_gem_half(
 /// Draws a coin as a two-tone gem: a light top triangle above a darker bottom
 /// triangle. The two widest rows touch, so the seam reads as a clean diagonal
 /// split once upscaled into chunky screen pixels.
-fn draw_gem(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), half_width: i32, hue: Hue) {
-    let sprite = Sprite::cell(grid, cell);
-    let top = GEM_CENTER - GEM_HALF_STEPS - 1;
-
+fn draw_gem(
+    d: &mut impl RaylibDraw,
+    sprite: &Sprite,
+    half_width: i32,
+    light: Color,
+    shadow: Color,
+) {
+    draw_gem_half(d, sprite, GEM_CENTER, GEM_TOP, true, half_width, light);
     draw_gem_half(
         d,
-        &sprite,
+        sprite,
         GEM_CENTER,
-        top,
-        true,
-        half_width,
-        hue.tint(PALETTE.gem_light),
-    );
-    draw_gem_half(
-        d,
-        &sprite,
-        GEM_CENTER,
-        top + GEM_HALF_STEPS + 1,
+        GEM_TOP + GEM_HALF_STEPS + 1,
         false,
         half_width,
-        hue.tint(PALETTE.gem_shadow),
+        shadow,
     );
 }
 
 impl Coins {
     pub fn new(cells: impl IntoIterator<Item = (i32, i32)>) -> Self {
-        Self {
-            cells: cells.into_iter().collect(),
-        }
+        let cells: HashSet<_> = cells.into_iter().collect();
+        let total = cells.len();
+        Self { cells, total }
     }
 
     /// Removes a coin at `cell`, returning whether one was actually there.
@@ -125,6 +153,16 @@ impl Coins {
 
     pub fn remaining(&self) -> usize {
         self.cells.len()
+    }
+
+    /// Number of coins collected so far, for the HUD counter.
+    pub fn collected(&self) -> usize {
+        self.total - self.remaining()
+    }
+
+    /// Number of coins the level started with, for the HUD counter.
+    pub fn total(&self) -> usize {
+        self.total
     }
 
     pub fn contains(&self, cell: (i32, i32)) -> bool {
@@ -141,20 +179,50 @@ impl Coins {
     pub fn draw(&self, d: &mut impl RaylibDraw, grid: &Grid, time: f32, hue: Hue) {
         for &cell in &self.cells {
             let phase = time * 3.0 + (cell.0 * 7 + cell.1 * 11) as f32;
-            let half_width = if phase.sin() > 0.0 {
-                GEM_HALF_WIDTH
-            } else {
-                GEM_HALF_WIDTH - 1
-            };
+            let sprite = Sprite::cell(grid, cell);
 
-            draw_gem(d, grid, cell, half_width, hue);
+            draw_gem(
+                d,
+                &sprite,
+                pulse_half_width(phase),
+                hue.tint(PALETTE.gem_light),
+                hue.tint(PALETTE.gem_shadow),
+            );
         }
+    }
+
+    /// Draws the enlarged coin beside the HUD counter through the same pulsing
+    /// gem path as the collectibles, just at a larger pixel scale.
+    pub fn draw_hud(&self, d: &mut impl RaylibDraw, x: i32, y: i32, time: f32, hue: Hue) {
+        let sprite = Sprite::hud(x, y, HUD_COIN_SCALE);
+
+        draw_gem(
+            d,
+            &sprite,
+            pulse_half_width(time * 3.0),
+            hue.tint(PALETTE.gem_light),
+            hue.tint(PALETTE.gem_shadow),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_counter_tracks_collected_and_total() {
+        let mut coins = Coins::new([(0, 0), (1, 1), (2, 2)]);
+
+        assert_eq!((coins.collected(), coins.total()), (0, 3));
+        assert!(coins.collect((1, 1)));
+        assert_eq!((coins.collected(), coins.total()), (1, 3));
+        assert!(!coins.collect((1, 1)));
+        assert_eq!(
+            (coins.remaining(), coins.collected(), coins.total()),
+            (2, 1, 3)
+        );
+    }
 
     #[test]
     fn gem_rows_form_symmetric_triangles() {
@@ -172,14 +240,21 @@ mod tests {
 
     #[test]
     fn gem_fits_inside_one_cell() {
-        let top = GEM_CENTER - GEM_HALF_STEPS - 1;
-        let bottom = top + 2 * (GEM_HALF_STEPS + 1) - 1;
+        const BOTTOM: i32 = GEM_TOP + 2 * (GEM_HALF_STEPS + 1) - 1;
 
-        assert!(top >= 0);
-        assert!(bottom < TILE_TEXTURE_SIZE as i32);
         const {
+            assert!(GEM_TOP >= 0);
+            assert!(BOTTOM < TILE_TEXTURE_SIZE as i32);
             assert!(GEM_CENTER - GEM_HALF_WIDTH >= 0);
             assert!(GEM_CENTER + GEM_HALF_WIDTH < TILE_TEXTURE_SIZE as i32);
         }
+    }
+
+    #[test]
+    fn gem_pulse_alternates_between_two_widths() {
+        use std::f32::consts::FRAC_PI_2;
+
+        assert_eq!(pulse_half_width(FRAC_PI_2), GEM_HALF_WIDTH);
+        assert_eq!(pulse_half_width(3.0 * FRAC_PI_2), GEM_HALF_WIDTH - 1);
     }
 }

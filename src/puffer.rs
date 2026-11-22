@@ -8,8 +8,8 @@ use crate::palette::{FishGrays, Gray, Hue, PALETTE};
 
 /// How long the fish rests between pulses.
 const IDLE_TIME: f32 = 2.0;
-/// How long the puffer puffs up before the area becomes dangerous.
-const WARNING_TIME: f32 = 0.5;
+/// How long the puffer visibly telegraphs before the area becomes dangerous.
+const WARNING_TIME: f32 = 0.8;
 /// How quickly the fish inflates.
 const INFLATE_TIME: f32 = 0.1;
 /// How long the fish stays fully inflated.
@@ -20,7 +20,7 @@ const DEFLATE_TIME: f32 = 0.1;
 /// the 16x16 tile.
 const IDLE_BODY_TEXELS: f32 = 12.0;
 /// How often warning bubbles are emitted.
-const WARNING_EMIT_INTERVAL: f32 = 0.08;
+const WARNING_EMIT_INTERVAL: f32 = 0.04;
 
 /// Pufferfish traps and their warning sparks.
 ///
@@ -162,7 +162,7 @@ impl Puffers {
                         let charge = (elapsed / WARNING_TIME).clamp(0.0, 1.0);
                         Some(TrapState::Closing {
                             elapsed: 0.0,
-                            from: 1.0 + 0.15 * charge,
+                            from: warning_scale(charge),
                             expanded: false,
                             warning_charge: charge,
                         })
@@ -323,6 +323,20 @@ impl Puffers {
         std::mem::take(&mut self.bursts)
     }
 
+    /// Whether a cell is covered by a puffer's dangerous 3x3 area right now.
+    ///
+    /// Darts use this so an expanded fish blocks its whole footprint instead of
+    /// only its centre tile. A closing, off-screen fish is harmless and does
+    /// not block anything.
+    pub fn blocks_projectile(&self, cell: (i32, i32)) -> bool {
+        self.traps.iter().any(|(&center, trap)| {
+            matches!(
+                trap.state,
+                TrapState::Expanded { .. } | TrapState::Deflating { .. }
+            ) && in_area(center, cell)
+        })
+    }
+
     fn update_particles(&mut self, dt: f32) {
         let drag = (-3.0 * dt).exp();
 
@@ -343,11 +357,12 @@ impl Puffers {
                 }
                 TrapState::Warning { elapsed, .. } => {
                     let charge = (*elapsed / WARNING_TIME).clamp(0.0, 1.0);
+                    draw_warning(d, grid, cell, charge, hue);
                     draw_fish(
                         d,
                         grid,
                         cell,
-                        1.0 + 0.15 * charge,
+                        warning_scale(charge),
                         &PALETTE.fish_warning,
                         hue,
                     );
@@ -382,6 +397,7 @@ impl Puffers {
                         let charge = *warning_charge * (1.0 - eased);
                         let scale = *from + (1.0 - *from) * eased;
                         let grays = if charge > 0.0 {
+                            draw_warning(d, grid, cell, charge, hue);
                             &PALETTE.fish_warning
                         } else {
                             &PALETTE.fish_idle
@@ -423,38 +439,49 @@ fn smooth(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Body scale during the warning phase. Shared by the live draw and the
+/// off-screen closing animation so the fish never snaps between poses.
+fn warning_scale(charge: f32) -> f32 {
+    1.0 + 0.2 * charge.clamp(0.0, 1.0)
+}
+
 #[derive(Clone, Copy)]
 struct SpikeStyle {
     horizontal: usize,
     vertical: usize,
     length: f32,
-    thickness: f32,
     spread: f32,
+    corner_spikes: bool,
 }
+
+/// Every spike is a 3x3-texel base with a 1-texel tip, so it reads as a point
+/// instead of a rectangle. Short idle spikes use a shallower tapered base.
+const SPIKE_BASE_WIDTH: f32 = 3.0;
+const SPIKE_TIP_WIDTH: f32 = 1.0;
+/// Pull full-size diagonal spikes one texel toward the body.
+const CORNER_SPIKE_INSET: f32 = 1.0;
 
 /// Odd counts keep a centred spike on all four sides of the small fish.
 const SMALL_SPIKES: SpikeStyle = SpikeStyle {
     horizontal: 3,
     vertical: 3,
     length: 2.0,
-    thickness: 1.0,
     spread: 0.55,
+    corner_spikes: false,
 };
 
-/// Expanded-puffer spikes are short so several fit along each side without
-/// turning into a solid comb. With a 40-texel body side, 7 spikes of 2 texels
-/// with 4-texel gaps fit comfortably: 7 * 2 + 6 * 4 = 38 <= 40.
+/// Expanded puffer keeps five spikes centred on each side. The outermost pair
+/// is replaced by one diagonal spike at each of the four corners.
+const EXPANDED_SIDE_SPIKES: usize = 5;
 const EXPANDED_SPIKE_LENGTH: f32 = 4.0;
-const EXPANDED_SPIKE_THICKNESS: f32 = 2.0;
-const EXPANDED_SPIKE_GAP: f32 = 4.0;
 
 /// Inflated-body scale whose body width matches the unexpanded fish body, so
 /// the animation starts from the same silhouette it ends on.
 const CLOSED_SCALE: f32 =
     IDLE_BODY_TEXELS / (TILE_TEXTURE_SIZE * 3.0 - 2.0 * EXPANDED_SPIKE_LENGTH);
-// Keep the outermost spikes clear of the rounded corners so their bases stay
-// flush instead of gaining or losing a texel where the outline curves inward.
-const EXPANDED_SPIKE_SPREAD: f32 = 0.90;
+// Leave the corner area free for the diagonal spikes. On a 40-texel body this
+// puts the five side spikes at -12, -6, 0, 6 and 12.
+const EXPANDED_SPIKE_SPREAD: f32 = 0.60;
 
 /// Maps texel coordinates (16 texels per cell) onto the screen.
 ///
@@ -501,6 +528,38 @@ impl PixelArt {
     }
 }
 
+/// Telegraphs the coming 3x3 danger area with corner brackets that grow toward
+/// the centre as the warning charge builds. Mid-side ticks appear near the end
+/// so the last moment before inflation reads as a countdown.
+fn draw_warning(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), charge: f32, hue: Hue) {
+    let art = PixelArt::area_3x3(grid, cell);
+    let charge = charge.clamp(0.0, 1.0);
+    let color = hue.tint_alpha(
+        PALETTE.warning_particle,
+        (70.0 + 185.0 * charge).round() as u8,
+    );
+    let edge = TILE_TEXTURE_SIZE * 3.0;
+    let span = (2.0 + 10.0 * charge).round();
+
+    // Four corner brackets close in along the border of the future blast area.
+    art.rect(d, 0.0, 0.0, span, 1.0, color);
+    art.rect(d, 0.0, 0.0, 1.0, span, color);
+    art.rect(d, edge - span, 0.0, span, 1.0, color);
+    art.rect(d, edge - 1.0, 0.0, 1.0, span, color);
+    art.rect(d, 0.0, edge - 1.0, span, 1.0, color);
+    art.rect(d, 0.0, edge - span, 1.0, span, color);
+    art.rect(d, edge - span, edge - 1.0, span, 1.0, color);
+    art.rect(d, edge - 1.0, edge - span, 1.0, span, color);
+
+    if charge > 0.5 {
+        let mid = edge * 0.5;
+        art.rect(d, mid - 2.0, 0.0, 4.0, 1.0, color);
+        art.rect(d, mid - 2.0, edge - 1.0, 4.0, 1.0, color);
+        art.rect(d, 0.0, mid - 2.0, 1.0, 4.0, color);
+        art.rect(d, edge - 1.0, mid - 2.0, 1.0, 4.0, color);
+    }
+}
+
 fn draw_fish(
     d: &mut impl RaylibDraw,
     grid: &Grid,
@@ -536,13 +595,12 @@ fn draw_inflated(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), scale: 
     // Body plus spikes spans the full 3x3 expansion area at full scale.
     let fill = scale.clamp(0.0, 1.0);
     let body = (TILE_TEXTURE_SIZE * 3.0 - 2.0 * EXPANDED_SPIKE_LENGTH) * fill;
-    let count = spike_count(body, EXPANDED_SPIKE_THICKNESS, EXPANDED_SPIKE_GAP);
     let spikes = SpikeStyle {
-        horizontal: count,
-        vertical: count,
+        horizontal: EXPANDED_SIDE_SPIKES,
+        vertical: EXPANDED_SIDE_SPIKES,
         length: EXPANDED_SPIKE_LENGTH * fill,
-        thickness: EXPANDED_SPIKE_THICKNESS,
         spread: EXPANDED_SPIKE_SPREAD,
+        corner_spikes: true,
     };
 
     draw_puffer_sprite(
@@ -647,35 +705,109 @@ fn draw_spikes(
     let half_w = body_w * 0.5;
     let half_h = body_h * 0.5;
     let length = style.length.max(1.0).round();
-    let thickness = style.thickness.max(1.0).round();
+    let base_len = spike_base_length(length);
+    let tip = SPIKE_TIP_WIDTH;
+    let top = (cy - half_h).round();
+    let bottom = (cy + half_h).round();
+    let left = (cx - half_w).round();
+    let right = (cx + half_w).round();
 
     for offset in spike_offsets(half_w, style.horizontal, style.spread) {
-        let x = (cx + offset - thickness * 0.5).round();
+        let base_x = (cx + offset - SPIKE_BASE_WIDTH * 0.5).round();
+        let tip_x = (cx + offset - tip * 0.5).round();
 
-        art.rect(
-            d,
-            x,
-            (cy - half_h - length).round(),
-            thickness,
-            length,
-            colors.spike,
-        );
-        art.rect(d, x, (cy + half_h).round(), thickness, length, colors.spike);
+        if base_len >= 1.0 {
+            art.rect(
+                d,
+                base_x,
+                top - base_len,
+                SPIKE_BASE_WIDTH,
+                base_len,
+                colors.spike,
+            );
+            art.rect(d, base_x, bottom, SPIKE_BASE_WIDTH, base_len, colors.spike);
+        }
+        art.rect(d, tip_x, top - length, tip, tip, colors.spike);
+        art.rect(d, tip_x, bottom + length - tip, tip, tip, colors.spike);
     }
 
     for offset in spike_offsets(half_h, style.vertical, style.spread) {
-        let y = (cy + offset - thickness * 0.5).round();
+        let base_y = (cy + offset - SPIKE_BASE_WIDTH * 0.5).round();
+        let tip_y = (cy + offset - tip * 0.5).round();
 
-        art.rect(
-            d,
-            (cx - half_w - length).round(),
-            y,
-            length,
-            thickness,
-            colors.spike,
-        );
-        art.rect(d, (cx + half_w).round(), y, length, thickness, colors.spike);
+        if base_len >= 1.0 {
+            art.rect(
+                d,
+                left - base_len,
+                base_y,
+                base_len,
+                SPIKE_BASE_WIDTH,
+                colors.spike,
+            );
+            art.rect(d, right, base_y, base_len, SPIKE_BASE_WIDTH, colors.spike);
+        }
+        art.rect(d, left - length, tip_y, tip, tip, colors.spike);
+        art.rect(d, right + length - tip, tip_y, tip, tip, colors.spike);
     }
+
+    if style.corner_spikes && base_len >= SPIKE_BASE_WIDTH {
+        // The base sits one texel into the rounded body corner so it touches
+        // the body orthogonally. A second full-size base, one texel closer to
+        // the body, widens the root before the inward-pulled tip.
+        let inset = CORNER_SPIKE_INSET;
+        let root = 1.0_f32;
+        let mut corner = |base_x, base_y, in_x, in_y, tip_x, tip_y| {
+            art.rect(
+                d,
+                base_x + in_x * root,
+                base_y + in_y * root,
+                base_len,
+                base_len,
+                colors.spike,
+            );
+            art.rect(d, base_x, base_y, base_len, base_len, colors.spike);
+            art.rect(d, tip_x, tip_y, tip, tip, colors.spike);
+        };
+
+        corner(
+            left - base_len + 1.0,
+            top - base_len + 1.0,
+            1.0,
+            1.0,
+            left - length + inset,
+            top - length + inset,
+        );
+        corner(
+            right - 1.0,
+            top - base_len + 1.0,
+            -1.0,
+            1.0,
+            right + length - tip - inset,
+            top - length + inset,
+        );
+        corner(
+            left - base_len + 1.0,
+            bottom - 1.0,
+            1.0,
+            -1.0,
+            left - length + inset,
+            bottom + length - tip - inset,
+        );
+        corner(
+            right - 1.0,
+            bottom - 1.0,
+            -1.0,
+            -1.0,
+            right + length - tip - inset,
+            bottom + length - tip - inset,
+        );
+    }
+}
+
+/// Length of the 3-texel-wide base. A 4-texel spike therefore has a 3x3 base
+/// and a 1-texel tip; shorter idle spikes keep a shallower taper.
+fn spike_base_length(length: f32) -> f32 {
+    (length - SPIKE_TIP_WIDTH).max(0.0).round()
 }
 
 /// Evenly spaces `count` spikes across the side, inset by `spread`.
@@ -693,15 +825,6 @@ fn spike_offsets(half: f32, count: usize, spread: f32) -> Vec<f32> {
     (0..count)
         .map(|index| -half + step * index as f32)
         .collect()
-}
-
-/// Number of spikes that fit along a side with the given thickness and gap.
-fn spike_count(side: f32, thickness: f32, gap: f32) -> usize {
-    if side <= thickness {
-        return 1;
-    }
-
-    (((side + gap) / (thickness + gap)).floor() as usize).max(1)
 }
 
 fn draw_rounded_square(
@@ -739,12 +862,14 @@ fn spawn_warning_particles(
 ) {
     let center = grid.cell_center(cell);
 
-    for _ in 0..2 {
+    for _ in 0..3 {
         let angle = rng.range(0.0, std::f32::consts::TAU);
         let dir = Vector2::new(angle.cos(), angle.sin());
-        let pos = center + dir * rng.range(2.0, CELL_SIZE * 0.45);
-        let vel = dir * rng.range(6.0, 24.0) + Vector2::new(0.0, -rng.range(4.0, 14.0));
-        let life = rng.range(0.2, 0.45);
+        // Bubbles rise from the rim of the future 3x3 area, not just the fish
+        // body, so the danger footprint is visible before inflation starts.
+        let pos = center + dir * rng.range(CELL_SIZE * 0.5, CELL_SIZE * 1.2);
+        let vel = dir * rng.range(8.0, 28.0) + Vector2::new(0.0, -rng.range(6.0, 16.0));
+        let life = rng.range(0.25, 0.5);
 
         particles.push(Particle {
             pos,
@@ -752,7 +877,7 @@ fn spawn_warning_particles(
             life,
             max_life: life,
             gray: PALETTE.warning_particle,
-            size: rng.range(0.9, 2.0),
+            size: rng.range(1.0, 2.2),
         });
     }
 }
@@ -1032,12 +1157,28 @@ mod tests {
     }
 
     #[test]
-    fn expanded_puffer_spikes_fill_each_side() {
+    fn expanded_puffer_leaves_the_corners_for_diagonal_spikes() {
         let body = TILE_TEXTURE_SIZE * 3.0 - 2.0 * EXPANDED_SPIKE_LENGTH;
-        let count = spike_count(body, EXPANDED_SPIKE_THICKNESS, EXPANDED_SPIKE_GAP);
+        let offsets = spike_offsets(body * 0.5, EXPANDED_SIDE_SPIKES, EXPANDED_SPIKE_SPREAD);
 
         assert_eq!(body, 40.0);
-        assert_eq!(count, 7);
+        assert_eq!(offsets, vec![-12.0, -6.0, 0.0, 6.0, 12.0]);
+
+        // No side spike reaches the corner region that now holds a diagonal one.
+        assert!(
+            offsets
+                .iter()
+                .all(|offset| offset.abs() < body * 0.5 - SPIKE_BASE_WIDTH)
+        );
+    }
+
+    #[test]
+    fn puffer_spikes_taper_from_a_three_texel_base_to_a_one_texel_tip() {
+        assert_eq!(SPIKE_BASE_WIDTH, 3.0);
+        assert_eq!(SPIKE_TIP_WIDTH, 1.0);
+        assert_eq!(spike_base_length(EXPANDED_SPIKE_LENGTH), 3.0);
+        assert_eq!(spike_base_length(SMALL_SPIKES.length), 1.0);
+        assert_eq!(spike_base_length(1.0), 0.0);
     }
 
     #[test]
@@ -1065,6 +1206,9 @@ mod tests {
         // An odd count puts one spike at offset zero on the left and right.
         assert_eq!(SMALL_SPIKES.horizontal, 3);
         assert_eq!(SMALL_SPIKES.vertical, 3);
+        const {
+            assert!(!SMALL_SPIKES.corner_spikes);
+        }
 
         let offsets = spike_offsets(
             IDLE_BODY_TEXELS * 0.5,

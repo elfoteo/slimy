@@ -1,5 +1,6 @@
 mod camera;
 mod coins;
+mod darts;
 mod effects;
 mod grates;
 mod grid;
@@ -15,15 +16,19 @@ use camera::FollowCamera;
 use coins::HUD_COIN_WIDTH;
 use grid::{Direction, WALL_COLOR};
 use level::Level;
-use palette::PALETTE;
+use palette::{Hue, PALETTE};
 use player::Player;
 use raylib::prelude::*;
 
-pub const WINDOW_WIDTH: i32 = 368;
-pub const WINDOW_HEIGHT: i32 = 448;
+/// Default and minimum window size. The window can be resized larger, but
+/// level generation still guarantees hazards are visible from this viewport.
+pub const MIN_WINDOW_WIDTH: i32 = 368;
+pub const MIN_WINDOW_HEIGHT: i32 = 448;
 
 /// How long the game pauses after a fatal hazard before restarting the level.
 const DEATH_PAUSE: f32 = 1.0;
+/// How long the jelly stays visible while squashing flat after a fatal hit.
+const DEATH_FADE: f32 = 0.25;
 
 /// Default-font sizes for the three HUD labels.
 const HUD_SCORE_FONT: i32 = 20;
@@ -32,9 +37,11 @@ const HUD_SEED_FONT: i32 = 12;
 
 fn main() {
     let (mut rl, thread) = raylib::init()
-        .size(WINDOW_WIDTH, WINDOW_HEIGHT)
+        .size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         .title("DOTM")
+        .resizable()
         .build();
+    rl.set_window_min_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
     rl.set_target_fps(60);
 
     let mut run_seed = SystemTime::now()
@@ -49,6 +56,7 @@ fn main() {
 
     while !rl.window_should_close() {
         let dt = rl.get_frame_time().min(0.05);
+        let screen = Vector2::new(rl.get_screen_width() as f32, rl.get_screen_height() as f32);
         level.effects.update(dt);
 
         if rl.is_key_pressed(KeyboardKey::KEY_R) {
@@ -63,11 +71,19 @@ fn main() {
         if death_timer > 0.0 {
             death_timer -= dt;
             camera.update(&player, dt);
-            let view = camera.view_rect(Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32));
-            level.spikes.update(dt, player.cell(), &level.grid, false);
+            let view = camera.view_rect(screen);
+
+            // Hazards keep running during the death pause, but the dead player
+            // is treated as being far away so nothing can hit them twice. Darts
+            // in particular fly out of the frame instead of hanging in mid-air.
+            let far_pos = Vector2::new(-1.0e6, -1.0e6);
+            let far_cell = (-1000, -1000);
+            level.spikes.update(dt, far_cell, &level.grid, true);
+            level.puffers.update(dt, far_cell, &level.grid, true, view);
             level
-                .puffers
-                .update(dt, player.cell(), &level.grid, false, view);
+                .darts
+                .update(dt, far_pos, &level.grid, &level.puffers, true);
+            drain_hazard_bursts(&mut level);
 
             if death_timer <= 0.0 {
                 score = level_start_score;
@@ -88,7 +104,7 @@ fn main() {
             // Update the camera before hazards so puffer visibility matches
             // the view the player is about to see.
             camera.update(&player, dt);
-            let view = camera.view_rect(Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32));
+            let view = camera.view_rect(screen);
 
             let spike_hit = level.spikes.update(dt, player.cell(), &level.grid, true);
             let puffer_hit = level
@@ -97,17 +113,14 @@ fn main() {
             let grate_hit = player
                 .take_impact()
                 .is_some_and(|(wall, dir)| level.grates.impact(wall, dir, &level.grid));
+            let dart_hit = level
+                .darts
+                .update(dt, player.pos(), &level.grid, &level.puffers, true);
 
-            // Every lethal hazard queues the same kind of burst, which is
-            // rendered by the single shared particle system.
-            let mut bursts = level.spikes.take_bursts();
-            bursts.extend(level.puffers.take_bursts());
-            bursts.extend(level.grates.take_bursts());
-            for pos in bursts {
-                level.effects.burst(pos);
-            }
+            drain_hazard_bursts(&mut level);
 
-            if spike_hit || puffer_hit || grate_hit {
+            if spike_hit || puffer_hit || grate_hit || dart_hit {
+                level.effects.death_burst(player.pos());
                 death_timer = DEATH_PAUSE;
             } else if level.coins.is_empty() && !player.is_moving() {
                 level_number += 1;
@@ -117,7 +130,15 @@ fn main() {
         }
 
         let level_text = format!("LEVEL {}", level.number);
+        let score_text = format!("SCORE {score}");
+        let count_text = format!("{}/{}", level.coins.collected(), level.coins.total());
         let coin_x = 10 + rl.measure_text(&level_text, HUD_INFO_FONT) + 10;
+        let count_x = coin_x + HUD_COIN_WIDTH + 4;
+        let panel_width = (rl
+            .measure_text(&score_text, HUD_SCORE_FONT)
+            .max(count_x + rl.measure_text(&count_text, HUD_INFO_FONT))
+            + 20)
+            .max(150);
         let time = rl.get_time() as f32;
         let mut d = rl.begin_drawing(&thread);
 
@@ -133,22 +154,30 @@ fn main() {
         // below, so the two meet without a seam.
         d.clear_background(WALL_COLOR);
 
-        let screen = Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32);
         let view = camera.view_rect(screen);
         let cam = camera.camera(screen);
         {
             let mut mode = d.begin_mode2D(cam);
             level.grid.draw(&mut mode, hue, view);
             level.coins.draw(&mut mode, &level.grid, time, hue);
-            player.draw(&mut mode, hue);
+            if death_timer > 0.0 {
+                let fade = ((DEATH_PAUSE - death_timer) / DEATH_FADE).clamp(0.0, 1.0);
+                if fade < 1.0 {
+                    player.draw_death(&mut mode, time, hue, fade);
+                }
+            } else {
+                player.draw(&mut mode, time, hue);
+            }
             level.spikes.draw(&mut mode, &level.grid, time, hue);
             level.puffers.draw(&mut mode, &level.grid, hue);
             level.grates.draw(&mut mode, &level.grid, hue);
+            level.darts.draw(&mut mode, &level.grid, hue);
             level.effects.draw(&mut mode, hue);
         }
 
+        draw_hud_panel(&mut d, panel_width, 54, hue);
         d.draw_text(
-            &format!("SCORE {score}"),
+            &score_text,
             10,
             6,
             HUD_SCORE_FONT,
@@ -163,8 +192,8 @@ fn main() {
         );
         level.coins.draw_hud(&mut d, coin_x, 26, time, hue);
         d.draw_text(
-            &format!("{}/{}", level.coins.collected(), level.coins.total()),
-            coin_x + HUD_COIN_WIDTH + 4,
+            &count_text,
+            count_x,
             29,
             HUD_INFO_FONT,
             hue.tint(PALETTE.hud_info),
@@ -172,10 +201,53 @@ fn main() {
         d.draw_text(
             &format!("SEED {:08X}  [R] REROLL", run_seed as u32),
             10,
-            WINDOW_HEIGHT - 20,
+            screen.y as i32 - 20,
             HUD_SEED_FONT,
             hue.tint(PALETTE.hud_seed),
         );
+    }
+}
+
+/// Opaque, pixel-art plate behind the top-left HUD so level coins cannot be
+/// mistaken for the counter gem. The bright frame and corner accents are tinted
+/// by the current hue while the plate itself is pure black.
+fn draw_hud_panel(d: &mut impl RaylibDraw, width: i32, height: i32, hue: Hue) {
+    let black = hue.tint(PALETTE.background);
+    let edge = hue.tint(PALETTE.hud_score);
+    let shadow = hue.tint(PALETTE.dart_outline);
+
+    d.draw_rectangle(0, 0, width, height, black);
+
+    // Crisp two-pixel frame with a darker inset line.
+    d.draw_rectangle(0, 0, width, 2, edge);
+    d.draw_rectangle(0, height - 2, width, 2, edge);
+    d.draw_rectangle(0, 0, 2, height, edge);
+    d.draw_rectangle(width - 2, 0, 2, height, edge);
+    d.draw_rectangle(2, 2, width - 4, 1, shadow);
+    d.draw_rectangle(2, height - 3, width - 4, 1, shadow);
+
+    // Reinforced corners.
+    for (x, y) in [
+        (0, 0),
+        (width - 5, 0),
+        (0, height - 5),
+        (width - 5, height - 5),
+    ] {
+        d.draw_rectangle(x, y, 5, 5, edge);
+    }
+}
+
+/// Feeds queued hazard bursts into the shared particle system. Dart impacts
+/// keep their backward cone; everything else keeps the radial burst.
+fn drain_hazard_bursts(level: &mut Level) {
+    let mut bursts = level.spikes.take_bursts();
+    bursts.extend(level.puffers.take_bursts());
+    bursts.extend(level.grates.take_bursts());
+    for pos in bursts {
+        level.effects.burst(pos);
+    }
+    for (pos, spray) in level.darts.take_bursts() {
+        level.effects.burst_in_cone(pos, spray);
     }
 }
 

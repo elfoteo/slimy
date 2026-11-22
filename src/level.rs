@@ -4,13 +4,14 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use raylib::prelude::*;
 
 use crate::coins::Coins;
+use crate::darts::{Darts, MAX_FREE_TILES, MIN_FREE_TILES};
 use crate::effects::Effects;
 use crate::grates::{GrateFaces, Grates};
 use crate::grid::{CELL_SIZE, CellType, Direction, Grid};
 use crate::palette::Hue;
 use crate::puffer::Puffers;
 use crate::spikes::Spikes;
-use crate::{WINDOW_HEIGHT, WINDOW_WIDTH};
+use crate::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 
 /// Size of the face grid used to grow the polyomino.
 const FACE_WIDTH: usize = 6;
@@ -39,8 +40,8 @@ const HUE_Y_DEGREES: f32 = 17.0;
 
 /// Half the camera view in world pixels. A slide starts with no look-ahead, so
 /// this is how far a player can see when they decide which way to go.
-const VIEW_HALF_WIDTH: f32 = WINDOW_WIDTH as f32 * 0.5;
-const VIEW_HALF_HEIGHT: f32 = WINDOW_HEIGHT as f32 * 0.5;
+const VIEW_HALF_WIDTH: f32 = MIN_WINDOW_WIDTH as f32 * 0.5;
+const VIEW_HALF_HEIGHT: f32 = MIN_WINDOW_HEIGHT as f32 * 0.5;
 
 type Point = (i32, i32);
 type Edge = (Point, Point);
@@ -104,6 +105,7 @@ pub struct Level {
     pub spikes: Spikes,
     pub puffers: Puffers,
     pub grates: Grates,
+    pub darts: Darts,
     pub effects: Effects,
     pub spawn: (i32, i32),
     pub number: u32,
@@ -217,17 +219,9 @@ fn finish_level(
     // Grates make some slides permanently fatal. Use a hazard-aware graph so
     // coins and puffer placement are based on cells the player can reach
     // without dying to static hazards.
-    let reachable_before_puffers = reachable_cells_with_grates(&grid, spawn, &grates);
+    let reachable_baseline = reachable_cells_with_grates(&grid, spawn, &grates);
 
-    if place_puffers(
-        &mut grid,
-        spawn,
-        &reachable_before_puffers,
-        &grates,
-        rng,
-        number,
-    ) == 0
-    {
+    if place_puffers(&mut grid, spawn, &reachable_baseline, &grates, rng, number) == 0 {
         // Pufferfish are part of the intended hazard mix, but a placement that
         // blocks exploration/connectivity must not be accepted.
         return None;
@@ -240,8 +234,8 @@ fn finish_level(
     let reachable_plain = reachable_cells(&grid, spawn);
 
     // Avoid levels where hazards cut off most of the explorable dungeon.
-    if reachable_before_puffers.len() >= 20
-        && reachable_after.len() * 100 / reachable_before_puffers.len().max(1) < 45
+    if reachable_baseline.len() >= 20
+        && reachable_after.len() * 100 / reachable_baseline.len().max(1) < 45
     {
         return None;
     }
@@ -268,8 +262,14 @@ fn finish_level(
         return None;
     }
 
+    // Turrets go last so every other hazard's placement and every solvability
+    // check sees exactly the layout it was designed for. Placement validates
+    // the final grid instead.
+    let dart_placements = place_darts(&mut grid, spawn, &reachable_after, &grates, rng);
+
     let spikes = Spikes::new(&grid, rng.next_u64());
     let puffers = Puffers::new(&grid, rng.next_u64());
+    let darts = Darts::new(dart_placements);
     let effects = Effects::new(rng.next_u64());
     let node_hues = build_node_hues(&grid, spawn, layout);
 
@@ -279,6 +279,7 @@ fn finish_level(
         spikes,
         puffers,
         grates,
+        darts,
         effects,
         spawn,
         number,
@@ -315,8 +316,10 @@ fn finish_level_unchecked(
         }
         coins = choose_coins(&grid, spawn, &safe, rng, number);
     }
+    let dart_placements = place_darts(&mut grid, spawn, &reachable, &grates, rng);
     let spikes = Spikes::new(&grid, rng.next_u64());
     let puffers = Puffers::new(&grid, rng.next_u64());
+    let darts = Darts::new(dart_placements);
     let effects = Effects::new(rng.next_u64());
     let node_hues = build_node_hues(&grid, spawn, layout);
 
@@ -326,6 +329,7 @@ fn finish_level_unchecked(
         spikes,
         puffers,
         grates,
+        darts,
         effects,
         spawn,
         number,
@@ -859,6 +863,120 @@ fn place_puffers(
     }
 
     selected.len()
+}
+
+/// Number of air tiles from `from` up to the first blocking tile in `dir`.
+///
+/// A dart is destroyed by anything that is not plain air, so this is also the
+/// exact distance one dart can travel from a turret.
+fn free_tiles_ahead(grid: &Grid, from: Point, dir: Direction) -> i32 {
+    let (dx, dy) = dir.delta();
+    let mut cell = from;
+    let mut count = 0;
+
+    while grid
+        .cell(cell.0 + dx, cell.1 + dy)
+        .is_some_and(|tile| tile.kind == CellType::Air)
+    {
+        cell = (cell.0 + dx, cell.1 + dy);
+        count += 1;
+    }
+
+    count
+}
+
+/// Whether the straight dart path from `from` in `dir` crosses `spawn`.
+fn corridor_hits_spawn(grid: &Grid, from: Point, dir: Direction, spawn: Point) -> bool {
+    let (dx, dy) = dir.delta();
+    let mut cell = from;
+
+    while grid
+        .cell(cell.0 + dx, cell.1 + dy)
+        .is_some_and(|tile| tile.kind == CellType::Air)
+    {
+        cell = (cell.0 + dx, cell.1 + dy);
+        if cell == spawn {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Places solid dart turrets on existing wall cells.
+///
+/// Replacing a wall with a turret keeps the slide graph unchanged, so every
+/// hazard and collectible invariant from the rest of generation still holds.
+/// Each level gets one or two turrets, chosen from the seeded RNG. A turret
+/// fires into an air corridor of at least `MIN_FREE_TILES` and at most
+/// `MAX_FREE_TILES` cells, so the player can cross it in half a firing interval.
+/// Corridors containing the spawn are rejected outright.
+fn place_darts(
+    grid: &mut Grid,
+    spawn: Point,
+    reachable: &HashSet<Point>,
+    grates: &Grates,
+    rng: &mut Rng,
+) -> HashMap<Point, Direction> {
+    let wanted = rng.range_inclusive(1, 2);
+    let mut candidates: Vec<(Point, Direction)> = Vec::new();
+
+    for y in 1..grid.height() as i32 - 1 {
+        for x in 1..grid.width() as i32 - 1 {
+            let cell = (x, y);
+            if grid
+                .cell(x, y)
+                .is_none_or(|tile| tile.kind != CellType::Wall)
+                || grates.contains(cell)
+                || (cell.0 - spawn.0).abs() + (cell.1 - spawn.1).abs() <= 3
+            {
+                continue;
+            }
+
+            for dir in Direction::ALL {
+                let (dx, dy) = dir.delta();
+                let first = (cell.0 + dx, cell.1 + dy);
+                if !reachable.contains(&first) {
+                    continue;
+                }
+
+                let free = free_tiles_ahead(grid, cell, dir);
+                if (MIN_FREE_TILES..=MAX_FREE_TILES).contains(&free)
+                    && !corridor_hits_spawn(grid, cell, dir, spawn)
+                {
+                    candidates.push((cell, dir));
+                }
+            }
+        }
+    }
+    rng.shuffle(&mut candidates);
+
+    let mut selected: Vec<(Point, Direction)> = Vec::new();
+    for (cell, dir) in candidates {
+        if selected.len() >= wanted {
+            break;
+        }
+        if selected
+            .iter()
+            .any(|&(other, _)| (other.0 - cell.0).abs() <= 3 && (other.1 - cell.1).abs() <= 3)
+        {
+            continue;
+        }
+
+        // Earlier turrets replaced walls, so the corridor cannot have changed,
+        // but rechecking keeps the placement rule local and explicit.
+        let free = free_tiles_ahead(grid, cell, dir);
+        if !(MIN_FREE_TILES..=MAX_FREE_TILES).contains(&free)
+            || corridor_hits_spawn(grid, cell, dir, spawn)
+        {
+            continue;
+        }
+
+        grid.set(cell.0, cell.1, CellType::Dart);
+        selected.push((cell, dir));
+    }
+
+    selected.into_iter().collect()
 }
 
 fn spike_candidate(grid: &Grid, cell: (i32, i32), spawn: (i32, i32)) -> bool {
@@ -1672,9 +1790,10 @@ fn slide_path_avoiding_puffers(
             }
             // Pufferfish cells are always lethal on contact.
             crate::grid::CellType::Puffer => return None,
-            crate::grid::CellType::Wall | crate::grid::CellType::Spike => {
-                return Some((current, passed));
-            }
+            // Turrets are solid blocks and stop slides like any other wall.
+            crate::grid::CellType::Wall
+            | crate::grid::CellType::Spike
+            | crate::grid::CellType::Dart => return Some((current, passed)),
         }
     }
 }
@@ -2541,6 +2660,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dart_turrets_are_solid_and_guard_valid_corridors() {
+        let mut placed = 0;
+
+        for seed in 0..16u64 {
+            for number in 1..=5 {
+                let level = cached_level(seed, number);
+                let distances = level.grid.distances_from(level.spawn);
+                let turrets: Vec<_> = level.darts.placements().collect();
+                assert!(
+                    (1..=2).contains(&turrets.len()),
+                    "seed {seed}, level {number} generated {} turrets",
+                    turrets.len()
+                );
+                placed += turrets.len();
+
+                for (cell, dir) in turrets {
+                    assert_eq!(
+                        level.grid.cell(cell.0, cell.1).map(|tile| tile.kind),
+                        Some(CellType::Dart),
+                        "turret cell {cell:?} does not match its placement for seed {seed}"
+                    );
+                    assert!(
+                        !level.grid.is_walkable(cell.0, cell.1),
+                        "turret at {cell:?} is not solid for seed {seed}"
+                    );
+                    assert!(
+                        Direction::ALL.iter().any(|&dir| {
+                            let (dx, dy) = dir.delta();
+                            distances.contains_key(&(cell.0 + dx, cell.1 + dy))
+                        }),
+                        "turret at {cell:?} has no reachable neighbour for seed {seed}, level {number}"
+                    );
+
+                    let free = free_tiles_ahead(&level.grid, cell, dir);
+                    assert!(
+                        (MIN_FREE_TILES..=MAX_FREE_TILES).contains(&free),
+                        "turret at {cell:?} guards {free} tiles for seed {seed}, level {number}"
+                    );
+                    assert!(
+                        !corridor_hits_spawn(&level.grid, cell, dir, level.spawn),
+                        "turret at {cell:?} fires through the spawn for seed {seed}, level {number}"
+                    );
+                }
+            }
+        }
+
+        assert!(placed > 0, "no dart turrets were generated");
     }
 
     #[test]

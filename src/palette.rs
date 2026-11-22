@@ -29,7 +29,10 @@ pub struct Palette {
     pub wall_outline: Gray,
     /// Inner step of the same outline, kept grayer for depth.
     pub wall_outline_inner: Gray,
-    pub player: Gray,
+    /// Six gray steps for the jelly sprite: outline/pupils, four body shades,
+    /// glint. The body steps stay bright because tinting is multiplicative;
+    /// the first step is deliberately dark for the edge and pupils.
+    pub jelly: [Gray; 6],
     /// Bright upper half of a coin gem.
     pub gem_light: Gray,
     /// Shaded lower half of a coin gem.
@@ -52,13 +55,18 @@ pub struct Palette {
     pub spike_highlight: Gray,
     pub spike_slot: Gray,
     pub spike_warning: Gray,
+
+    pub dart_outline: Gray,
+    pub dart_body: Gray,
+    pub dart_barrel: Gray,
+    pub dart_charge: Gray,
 }
 
 pub const PALETTE: Palette = Palette {
     background: 0,
     wall_outline: 255,
     wall_outline_inner: 150,
-    player: 255,
+    jelly: [70, 165, 195, 225, 245, 255],
     gem_light: 250,
     gem_shadow: 145,
     hud_score: 235,
@@ -100,6 +108,11 @@ pub const PALETTE: Palette = Palette {
     spike_highlight: 255,
     spike_slot: 45,
     spike_warning: 225,
+
+    dart_outline: 60,
+    dart_body: 200,
+    dart_barrel: 130,
+    dart_charge: 255,
 };
 
 /// The current colour tint, stored as an RGB multiplier for palette grays.
@@ -210,10 +223,30 @@ mod tests {
     }
 
     #[test]
-    fn player_gray_resolves_to_the_current_hue() {
+    fn jelly_gray_resolves_to_the_current_hue() {
         let hue = Hue::from_degrees(200.0);
-        let player = hue.tint(PALETTE.player);
-        assert_eq!((player.r, player.g, player.b), (hue.r, hue.g, hue.b));
+        let glint = hue.tint(PALETTE.jelly[5]);
+        assert_eq!((glint.r, glint.g, glint.b), (hue.r, hue.g, hue.b));
+    }
+
+    #[test]
+    fn jelly_shades_run_from_dark_to_bright() {
+        const {
+            assert!(PALETTE.jelly[0] < PALETTE.jelly[1]);
+            assert!(PALETTE.jelly[1] < PALETTE.jelly[2]);
+            assert!(PALETTE.jelly[2] < PALETTE.jelly[3]);
+            assert!(PALETTE.jelly[3] < PALETTE.jelly[4]);
+            assert!(PALETTE.jelly[4] < PALETTE.jelly[5]);
+        }
+    }
+
+    #[test]
+    fn jelly_body_stays_bright_and_outline_stays_dark() {
+        const {
+            assert!(PALETTE.jelly[0] <= 80);
+            assert!(PALETTE.jelly[1] >= 160);
+            assert!(PALETTE.jelly[4] >= 240);
+        }
     }
 
     #[test]

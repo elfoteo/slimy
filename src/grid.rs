@@ -148,6 +148,8 @@ pub enum CellType {
     /// A pufferfish hazard resting on the floor. Walkable while idle, but it
     /// inflates into the surrounding 3x3 area when disturbed.
     Puffer,
+    /// A solid dart turret. It fires along one fixed axis on a timer.
+    Dart,
 }
 
 /// Logical resolution tile art is authored at. Every tile renderer draws in a
@@ -322,6 +324,11 @@ pub struct SpikeTile;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PufferTile;
 
+/// Dart turret block. The fixture itself is drawn by the dart layer so it can
+/// show its firing direction and charge state.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DartTile;
+
 impl AirTile {
     pub fn draw(d: &mut impl RaylibDraw, ctx: &TileContext, hue: Hue) {
         ctx.fill(
@@ -401,6 +408,13 @@ impl PufferTile {
     }
 }
 
+impl DartTile {
+    pub fn draw(d: &mut impl RaylibDraw, ctx: &TileContext) {
+        // Same masonry as a wall; the dart layer draws the gun on top.
+        WallTile::draw(d, ctx);
+    }
+}
+
 impl CellType {
     /// Draws this cell's tile using a read-only view of its neighbours.
     pub fn draw(self, d: &mut impl RaylibDraw, ctx: &TileContext, hue: Hue) {
@@ -409,10 +423,11 @@ impl CellType {
             CellType::Wall => WallTile::draw(d, ctx),
             CellType::Spike => SpikeTile::draw(d, ctx, hue),
             CellType::Puffer => PufferTile::draw(d, ctx, hue),
+            CellType::Dart => DartTile::draw(d, ctx),
         }
 
         // Solid hazard blocks use the same air-facing outline as walls.
-        if self == CellType::Wall || self == CellType::Spike {
+        if matches!(self, CellType::Wall | CellType::Spike | CellType::Dart) {
             draw_wall_borders(d, ctx, hue);
         }
     }

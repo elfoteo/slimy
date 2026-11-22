@@ -1,13 +1,114 @@
 use raylib::prelude::*;
 
-use crate::grid::{CELL_SIZE, Direction, Grid};
+use crate::grid::{Direction, Grid, TILE_SCALE};
 use crate::palette::{Hue, PALETTE};
 
 /// How fast the player glides, measured in cells per second.
-const CELLS_PER_SECOND: f32 = 30.0;
+pub(crate) const CELLS_PER_SECOND: f32 = 30.0;
+/// Brief crouch before a dash, matching the demo's windup.
+const WINDUP: f32 = 0.1;
+/// Distance from the cell centre to the jelly's base, in low-res texels.
+const IDLE_OFFSET: f32 = 8.0;
+const DASH_OFFSET: f32 = 5.5;
+/// Jelly mould dimensions in low-res texels.
+const JELLY_W: f32 = 6.0;
+const JELLY_H: f32 = 11.0;
+/// Sampling radius around the base anchor, in low-res texels.
+const JELLY_R: i32 = 26;
 
 /// From/to slide-graph nodes and the `0..=1` progress between them.
 type SlideTransition = ((i32, i32), (i32, i32), f32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JellyState {
+    Idle,
+    Windup,
+    Dash,
+}
+
+#[derive(Clone, Copy)]
+struct Spring {
+    x: f32,
+    v: f32,
+    t: f32,
+    k: f32,
+    c: f32,
+}
+
+impl Spring {
+    fn new(k: f32, c: f32) -> Self {
+        Self {
+            x: 0.0,
+            v: 0.0,
+            t: 0.0,
+            k,
+            c,
+        }
+    }
+
+    fn step(&mut self, dt: f32) {
+        let a = -self.k * (self.x - self.t) - self.c * self.v;
+        self.v += a * dt;
+        self.x += self.v * dt;
+    }
+}
+
+fn dir_vec(dir: Direction) -> Vector2 {
+    match dir {
+        Direction::Up => Vector2::new(0.0, -1.0),
+        Direction::Down => Vector2::new(0.0, 1.0),
+        Direction::Left => Vector2::new(-1.0, 0.0),
+        Direction::Right => Vector2::new(1.0, 0.0),
+    }
+}
+
+/// Inward normal for a jelly resting against a solid tile in `dir`.
+fn surface_normal(dir: Direction) -> Vector2 {
+    let d = dir_vec(dir);
+    Vector2::new(-d.x, -d.y)
+}
+
+/// Rest the spawned jelly against a real neighbouring solid. Down is preferred
+/// so ordinary floor spawns keep their familiar pose; otherwise any wall will do.
+fn spawn_normal(cell: (i32, i32), grid: &Grid) -> Vector2 {
+    for dir in [
+        Direction::Down,
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+    ] {
+        let (dx, dy) = dir.delta();
+        if !grid.is_walkable(cell.0 + dx, cell.1 + dy) {
+            return surface_normal(dir);
+        }
+    }
+    surface_normal(Direction::Down)
+}
+
+fn same_dir(a: Vector2, b: Vector2) -> bool {
+    (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5
+}
+
+fn dot(a: Vector2, b: Vector2) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+/// The implicit jelly silhouette: a tapered body with a scalloped dome on top.
+fn jelly_inside(x: f32, y: f32) -> bool {
+    if y < 0.0 || y > JELLY_H {
+        return false;
+    }
+
+    let t = y / JELLY_H;
+    let w = JELLY_W * (1.0 - 0.12 * t);
+    if x.abs() > w {
+        return false;
+    }
+
+    let dome = (1.0 - (x / JELLY_W) * (x / JELLY_W)).max(0.0).sqrt();
+    let top = (JELLY_H - 2.4) + 2.4 * dome + 0.9 * (x * 1.05).abs().cos() - 0.4;
+    y <= top
+}
 
 /// The player piece. It lives on a grid cell but is rendered at a smooth,
 /// interpolated pixel position while sliding.
@@ -22,9 +123,24 @@ pub struct Player {
     distance: f32,
     /// How far along the current slide we are, in cells.
     traveled: f32,
-    moving: bool,
     /// The wall cell and slide direction of the most recently completed slide.
     impact: Option<((i32, i32), Direction)>,
+    state: JellyState,
+    timer: f32,
+    dir: Option<Direction>,
+    /// Inward surface normal: from the wall into the jelly.
+    n: Vector2,
+    /// Eases the base between the surface and mid-air.
+    off: f32,
+    /// Direction the eyes look toward.
+    look: Vector2,
+    blink: f32,
+    blink_t: f32,
+    idle_t: f32,
+    s_py: Spring,
+    s_px: Spring,
+    s_sk: Spring,
+    rng: u64,
     /// Cells crossed since the last call to [`Player::take_visited`].
     visited: Vec<(i32, i32)>,
 }
@@ -40,24 +156,55 @@ impl Player {
             pos: grid.cell_center(cell),
             distance: 0.0,
             traveled: 0.0,
-            moving: false,
             impact: None,
+            state: JellyState::Idle,
+            timer: 0.0,
+            dir: None,
+            n: spawn_normal(cell, grid),
+            off: IDLE_OFFSET,
+            look: Vector2::new(1.0, 0.0),
+            blink: 2.0,
+            blink_t: 0.0,
+            idle_t: 2.0,
+            s_py: Spring::new(240.0, 8.0),
+            s_px: Spring::new(240.0, 8.0),
+            s_sk: Spring::new(160.0, 5.0),
+            rng: 0x1234_5678_9ABC_DEF0,
             visited: Vec::new(),
         }
     }
 
-    /// Start sliding in `dir` until the last walkable cell in that direction.
-    /// Input is ignored while a slide is already in progress.
+    fn rand(&mut self) -> f32 {
+        self.rng = self
+            .rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.rng >> 33) as f32) / (u32::MAX as f32)
+    }
+
+    /// Start a dash in `dir`, with the jelly's windup and launch springs.
+    /// Input is ignored while winding up or dashing.
     pub fn press(&mut self, dir: Direction, grid: &Grid) {
-        if self.moving {
+        if self.state != JellyState::Idle {
             return;
         }
 
+        let d = dir_vec(dir);
+        self.look = d;
         let target = grid.slide_target(self.cell, dir);
+
+        // A blocked direction still has a solid tile next to us, so turn the
+        // jelly to stick to it instead of only playing a bump animation.
         if target == self.cell {
+            self.n = surface_normal(dir);
+            self.s_py.x = -0.25;
+            self.s_px.x = 0.15;
             return;
         }
 
+        self.dir = Some(dir);
+        self.state = JellyState::Windup;
+        self.timer = WINDUP;
         self.from_pos = grid.cell_center(self.cell);
         self.to_pos = grid.cell_center(target);
         self.from_cell = self.cell;
@@ -65,61 +212,118 @@ impl Player {
         self.distance = (target.0 - self.cell.0).unsigned_abs() as f32
             + (target.1 - self.cell.1).unsigned_abs() as f32;
         self.traveled = 0.0;
-        self.moving = true;
         self.impact = None;
+
+        let along = same_dir(d, self.n);
+        self.s_py.t = if along { -0.3 } else { -0.15 };
+        self.s_px.t = if along { 0.25 } else { -0.05 };
     }
 
-    /// Advance the current slide at a constant [`CELLS_PER_SECOND`].
-    pub fn update(&mut self, dt: f32) {
-        if !self.moving {
-            return;
-        }
+    fn launch(&mut self) {
+        self.state = JellyState::Dash;
 
-        self.traveled = (self.traveled + CELLS_PER_SECOND * dt).min(self.distance);
+        let d = dir_vec(self.dir.expect("a windup always has a direction"));
+        let along = dot(d, self.n).abs() > 0.5;
+        self.s_py.t = if along { 0.6 } else { 0.0 };
+        self.s_px.t = if along { 0.0 } else { 0.6 };
+        self.s_py.x = if along { 0.2 } else { 0.0 };
+        self.s_px.x = if along { 0.0 } else { 0.2 };
+        self.s_sk.v = if along { 0.0 } else { -d.x * 3.0 };
+    }
 
-        // Commit each cell boundary as it is crossed so pickups can react
-        // during the slide rather than only at the destination.
+    fn land(&mut self) {
+        let dir = self.dir.expect("a dash always has a direction");
+        let d = dir_vec(dir);
+        self.n = Vector2::new(-d.x, -d.y);
+
+        self.cell = self.target;
+        self.pos = self.to_pos;
+        self.state = JellyState::Idle;
+
+        self.s_py.x = -0.45;
+        self.s_py.v = 0.0;
+        self.s_py.t = 0.0;
+        self.s_px.x = 0.0;
+        self.s_px.v = 0.0;
+        self.s_px.t = 0.0;
+        self.s_sk.x = 0.0;
+        self.s_sk.v = if self.rand() < 0.5 { -7.0 } else { 7.0 };
+        self.idle_t = 2.0;
+
         let dx = (self.target.0 - self.from_cell.0).signum();
         let dy = (self.target.1 - self.from_cell.1).signum();
-        let passed = self.traveled.floor() as i32;
-        let new_cell = (
-            self.from_cell.0 + dx * passed,
-            self.from_cell.1 + dy * passed,
-        );
+        self.impact = Some(((self.target.0 + dx, self.target.1 + dy), dir));
+    }
 
-        while self.cell != new_cell {
-            self.cell = (self.cell.0 + dx, self.cell.1 + dy);
-            self.visited.push(self.cell);
+    /// Advance the dash and all the jelly animation springs.
+    pub fn update(&mut self, dt: f32) {
+        if self.state == JellyState::Windup {
+            self.timer -= dt;
+            if self.timer <= 0.0 {
+                self.launch();
+            }
         }
 
-        let t = self.traveled / self.distance;
-        self.pos = Vector2::new(
-            self.from_pos.x + (self.to_pos.x - self.from_pos.x) * t,
-            self.from_pos.y + (self.to_pos.y - self.from_pos.y) * t,
-        );
+        if self.state == JellyState::Dash {
+            self.traveled = (self.traveled + CELLS_PER_SECOND * dt).min(self.distance);
 
-        if t >= 1.0 {
-            self.cell = self.target;
-            self.pos = self.to_pos;
-            self.moving = false;
+            // Commit each cell boundary as it is crossed so pickups can react
+            // during the dash rather than only at the destination.
+            let dx = (self.target.0 - self.from_cell.0).signum();
+            let dy = (self.target.1 - self.from_cell.1).signum();
+            let passed = self.traveled.floor() as i32;
+            let new_cell = (
+                self.from_cell.0 + dx * passed,
+                self.from_cell.1 + dy * passed,
+            );
 
-            if self.target != self.from_cell {
-                let dx = (self.target.0 - self.from_cell.0).signum();
-                let dy = (self.target.1 - self.from_cell.1).signum();
-                let dir = match (dx, dy) {
-                    (0, -1) => Direction::Up,
-                    (0, 1) => Direction::Down,
-                    (-1, 0) => Direction::Left,
-                    (1, 0) => Direction::Right,
-                    _ => unreachable!("a completed slide always has a cardinal direction"),
-                };
-                self.impact = Some(((self.target.0 + dx, self.target.1 + dy), dir));
+            while self.cell != new_cell {
+                self.cell = (self.cell.0 + dx, self.cell.1 + dy);
+                self.visited.push(self.cell);
             }
+
+            let t = self.traveled / self.distance;
+            self.pos = Vector2::new(
+                self.from_pos.x + (self.to_pos.x - self.from_pos.x) * t,
+                self.from_pos.y + (self.to_pos.y - self.from_pos.y) * t,
+            );
+
+            if t >= 1.0 {
+                self.land();
+            }
+        }
+
+        let off_t = if self.state == JellyState::Dash {
+            DASH_OFFSET
+        } else {
+            IDLE_OFFSET
+        };
+        self.off += (off_t - self.off) * (dt * 22.0).min(1.0);
+
+        self.s_py.step(dt);
+        self.s_px.step(dt);
+        self.s_sk.step(dt);
+
+        self.blink -= dt;
+        if self.blink <= 0.0 {
+            self.blink_t = 0.13;
+            self.blink = 1.8 + self.rand() * 3.0;
+        }
+        if self.blink_t > 0.0 {
+            self.blink_t -= dt;
+        }
+
+        self.idle_t -= dt;
+        if self.idle_t <= 0.0 && self.state == JellyState::Idle {
+            let sign = if self.rand() < 0.5 { -1.0 } else { 1.0 };
+            self.s_sk.v += sign * 5.0;
+            self.s_py.v += 2.0;
+            self.idle_t = 2.5 + self.rand() * 3.0;
         }
     }
 
     /// Returns and clears the wall cell hit by the most recently completed
-    /// slide, together with the slide direction.
+    /// dash, together with the dash direction.
     pub fn take_impact(&mut self) -> Option<((i32, i32), Direction)> {
         self.impact.take()
     }
@@ -139,8 +343,12 @@ impl Player {
         self.pos
     }
 
-    /// Unit direction of the current slide, or zero when standing still.
+    /// Unit direction of the current dash, or the most recent one at rest.
     pub fn direction(&self) -> Vector2 {
+        if self.state == JellyState::Dash {
+            return dir_vec(self.dir.expect("a dash always has a direction"));
+        }
+
         let dx = self.to_pos.x - self.from_pos.x;
         let dy = self.to_pos.y - self.from_pos.y;
         let len = (dx * dx + dy * dy).sqrt();
@@ -152,30 +360,149 @@ impl Player {
     }
 
     pub fn is_moving(&self) -> bool {
-        self.moving
+        self.state == JellyState::Dash
     }
 
-    /// Endpoints and `0..=1` progress of the current slide, when moving.
+    /// Endpoints and `0..=1` progress of the current dash, when moving.
     ///
     /// The endpoints are stopping cells, i.e. nodes of the level's slide graph.
     pub fn slide_transition(&self) -> Option<SlideTransition> {
-        self.moving.then_some((
+        (self.state == JellyState::Dash).then_some((
             self.from_cell,
             self.target,
             (self.traveled / self.distance).clamp(0.0, 1.0),
         ))
     }
 
-    /// Draws the player as a simple square.
-    pub fn draw(&self, d: &mut impl RaylibDraw, hue: Hue) {
-        let half = CELL_SIZE * 0.35;
-        d.draw_rectangle(
-            (self.pos.x - half) as i32,
-            (self.pos.y - half) as i32,
-            (half * 2.0) as i32,
-            (half * 2.0) as i32,
-            hue.tint(PALETTE.player),
-        );
+    /// Draws the live jelly.
+    pub fn draw(&self, d: &mut impl RaylibDraw, time: f32, hue: Hue) {
+        self.draw_impl(d, time, hue, None);
+    }
+
+    /// Draws the jelly squashing flat and fading out after a fatal hit.
+    pub fn draw_death(&self, d: &mut impl RaylibDraw, time: f32, hue: Hue, progress: f32) {
+        self.draw_impl(d, time, hue, Some(progress.clamp(0.0, 1.0)));
+    }
+
+    /// Draws the demo jelly: an implicit scalloped shape shaded with six
+    /// hue-tinted grays, warped by the spring-driven squash, stretch and shear.
+    fn draw_impl(&self, d: &mut impl RaylibDraw, time: f32, hue: Hue, death: Option<f32>) {
+        let idle_breath = if death.is_none() && self.state == JellyState::Idle {
+            (time * 2.2).sin() * 0.035
+        } else {
+            0.0
+        };
+        let (sy, sx, alpha) = match death {
+            Some(t) => {
+                let squash = 1.0 - 0.85 * t;
+                (
+                    ((1.0 + self.s_py.x) * squash).max(0.15),
+                    ((1.0 + self.s_px.x) / squash.sqrt() * (1.0 + 0.35 * t)).max(0.2),
+                    (255.0 * (1.0 - t) * (1.0 - t)).round() as u8,
+                )
+            }
+            None => {
+                let sy = (1.0 + self.s_py.x + idle_breath).max(0.3);
+                (sy, (1.0 + self.s_px.x) / sy.sqrt(), 255)
+            }
+        };
+
+        let base_x = self.pos.x / TILE_SCALE;
+        let base_y = self.pos.y / TILE_SCALE;
+        let ax = (base_x - self.n.x * self.off).round() as i32;
+        let ay = (base_y - self.n.y * self.off).round() as i32;
+
+        let n = self.n;
+        let tvx = -n.y;
+        let tvy = n.x;
+        let look = (self.look.x * tvx + self.look.y * tvy)
+            .round()
+            .clamp(-1.0, 1.0) as i32;
+        let blink = death.is_none() && self.blink_t > 0.0;
+        let bcx = ax as f32 + n.x * JELLY_H * sy * 0.5;
+        let bcy = ay as f32 + n.y * JELLY_H * sy * 0.5;
+
+        let n_px = JELLY_R * 2;
+        let mut mask = vec![false; (n_px * n_px) as usize];
+        let mut shades = vec![0i32; (n_px * n_px) as usize];
+
+        for j in 0..n_px {
+            for i in 0..n_px {
+                let wx = ax - JELLY_R + i;
+                let wy = ay - JELLY_R + j;
+                let dx = wx as f32 + 0.5 - ax as f32;
+                let dy = wy as f32 + 0.5 - ay as f32;
+                let ly = (dx * n.x + dy * n.y) / sy;
+                let lx = (dx * tvx + dy * tvy) / sx - self.s_sk.x * ly * 0.12;
+                if !jelly_inside(lx, ly) {
+                    continue;
+                }
+
+                let idx = (j * n_px + i) as usize;
+                mask[idx] = true;
+
+                let nx = (wx as f32 + 0.5 - bcx) / 8.0;
+                let ny = (wy as f32 + 0.5 - bcy) / 8.0;
+                let v = 2.4 - (nx * 0.6 + ny * 0.7) * 1.6 + 0.35 * (lx * 1.05).cos();
+                let mut k = v.round().clamp(1.0, 4.0) as i32;
+                if ly < 1.2 {
+                    k = 1;
+                }
+                if nx > -0.6 && nx < -0.35 && ny > -0.75 && ny < -0.25 {
+                    k = 5;
+                }
+
+                let ix = lx.floor() as i32 - look;
+                let iy = ly.floor() as i32;
+                let eye_cols = ix == -4 || ix == -3 || ix == 2 || ix == 3;
+                let eye_rows = if blink {
+                    iy == 5
+                } else {
+                    (4..=6).contains(&iy)
+                };
+                if eye_cols && eye_rows {
+                    k = if (ix == -4 || ix == 2) && iy == 6 && !blink {
+                        5
+                    } else {
+                        0
+                    };
+                }
+                shades[idx] = k;
+            }
+        }
+
+        let colors: [Color; 6] = std::array::from_fn(|i| hue.tint_alpha(PALETTE.jelly[i], alpha));
+        for j in 0..n_px {
+            for i in 0..n_px {
+                let idx = (j * n_px + i) as usize;
+                if !mask[idx] {
+                    continue;
+                }
+
+                let filled = |a: i32, b: i32| -> bool {
+                    if a < 0 || b < 0 || a >= n_px || b >= n_px {
+                        false
+                    } else {
+                        mask[(b * n_px + a) as usize]
+                    }
+                };
+                let edge = !filled(i - 1, j)
+                    || !filled(i + 1, j)
+                    || !filled(i, j - 1)
+                    || !filled(i, j + 1);
+                let shade = if edge { 0 } else { shades[idx] };
+
+                d.draw_rectangle_rec(
+                    Rectangle::new(
+                        (ax - JELLY_R + i) as f32 * TILE_SCALE,
+                        (ay - JELLY_R + j) as f32 * TILE_SCALE,
+                        TILE_SCALE,
+                        TILE_SCALE,
+                    ),
+                    colors[shade as usize],
+                );
+            }
+        }
     }
 }
 
@@ -184,41 +511,81 @@ mod tests {
     use super::*;
     use crate::grid::CellType;
 
-    #[test]
-    fn slide_reports_every_crossed_cell() {
+    fn corridor() -> Grid {
         let mut grid = Grid::filled(7, 3, CellType::Wall, Vector2::new(0.0, 0.0));
         for x in 1..=5 {
             grid.set(x, 1, CellType::Air);
         }
+        grid
+    }
+
+    #[test]
+    fn dash_waits_through_the_windup() {
+        let grid = corridor();
         let mut player = Player::new((1, 1), &grid);
 
         player.press(Direction::Right, &grid);
         player.update(0.05);
-        assert_eq!(player.take_visited(), vec![(2, 1)]);
+        assert!(!player.is_moving());
+        assert_eq!(player.cell(), (1, 1));
+
+        player.update(0.06);
+        assert!(player.is_moving());
+    }
+
+    #[test]
+    fn jelly_lands_with_its_base_against_the_wall() {
+        let grid = corridor();
+        let mut player = Player::new((1, 1), &grid);
+
+        player.press(Direction::Right, &grid);
+        player.update(0.1);
+        player.update(1.0);
+
+        let left = Vector2::new(-1.0, 0.0);
+        assert!(same_dir(player.n, left));
+    }
+
+    #[test]
+    fn jelly_springs_settle_back_to_rest() {
+        let mut spring = Spring::new(240.0, 8.0);
+        spring.x = 0.5;
+        for _ in 0..240 {
+            spring.step(1.0 / 60.0);
+        }
+        assert!(spring.x.abs() < 0.01);
+        assert!(spring.v.abs() < 0.01);
+    }
+
+    #[test]
+    fn slide_reports_every_crossed_cell() {
+        let grid = corridor();
+        let mut player = Player::new((1, 1), &grid);
+
+        player.press(Direction::Right, &grid);
+        player.update(0.1);
+        assert_eq!(player.take_visited(), vec![(2, 1), (3, 1), (4, 1)]);
         assert!(player.is_moving());
 
-        player.update(1.0);
-        assert_eq!(player.take_visited(), vec![(3, 1), (4, 1), (5, 1)]);
+        player.update(0.05);
+        assert_eq!(player.take_visited(), vec![(5, 1)]);
         assert!(!player.is_moving());
     }
 
     #[test]
     fn slide_reports_its_graph_transition() {
-        let mut grid = Grid::filled(7, 3, CellType::Wall, Vector2::new(0.0, 0.0));
-        for x in 1..=5 {
-            grid.set(x, 1, CellType::Air);
-        }
+        let grid = corridor();
         let mut player = Player::new((1, 1), &grid);
 
         assert_eq!(player.slide_transition(), None);
 
         player.press(Direction::Right, &grid);
-        player.update(0.05);
+        player.update(0.1);
         let (from, to, progress) = player
             .slide_transition()
-            .expect("a moving player has a transition");
+            .expect("a dashing player has a transition");
         assert_eq!((from, to), ((1, 1), (5, 1)));
-        assert!((progress - 0.375).abs() < 0.001);
+        assert!((progress - 0.75).abs() < 0.001);
 
         player.update(1.0);
         assert_eq!(player.slide_transition(), None);
@@ -226,13 +593,11 @@ mod tests {
 
     #[test]
     fn slide_reports_the_wall_it_hit() {
-        let mut grid = Grid::filled(7, 3, CellType::Wall, Vector2::new(0.0, 0.0));
-        for x in 1..=5 {
-            grid.set(x, 1, CellType::Air);
-        }
+        let grid = corridor();
         let mut player = Player::new((1, 1), &grid);
 
         player.press(Direction::Right, &grid);
+        player.update(0.1);
         player.update(1.0);
 
         assert!(!player.is_moving());
@@ -241,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_press_does_not_report_an_impact() {
+    fn blocked_press_turns_the_jelly_onto_the_wall() {
         let mut grid = Grid::filled(3, 3, CellType::Wall, Vector2::new(0.0, 0.0));
         grid.set(1, 1, CellType::Air);
         let mut player = Player::new((1, 1), &grid);
@@ -250,5 +615,50 @@ mod tests {
 
         assert!(!player.is_moving());
         assert_eq!(player.take_impact(), None);
+        assert!(same_dir(player.n, Vector2::new(-1.0, 0.0)));
+        assert!(player.s_py.x < 0.0);
+        assert!(player.s_px.x > 0.0);
+    }
+
+    #[test]
+    fn spawn_rests_against_a_real_wall_when_there_is_no_floor() {
+        let mut grid = Grid::filled(7, 7, CellType::Wall, Vector2::new(0.0, 0.0));
+        grid.set(3, 2, CellType::Air);
+        grid.set(3, 3, CellType::Air);
+        grid.set(3, 4, CellType::Air);
+
+        let player = Player::new((3, 3), &grid);
+
+        // Below is open, so the jelly uses the wall on its left instead.
+        assert!(same_dir(player.n, Vector2::new(1.0, 0.0)));
+    }
+
+    #[test]
+    fn pressing_down_is_allowed_when_spawn_is_not_based_down() {
+        let mut grid = Grid::filled(7, 7, CellType::Wall, Vector2::new(0.0, 0.0));
+        grid.set(3, 1, CellType::Air);
+        grid.set(3, 2, CellType::Air);
+        grid.set(3, 3, CellType::Air);
+        let mut player = Player::new((3, 1), &grid);
+
+        assert!(!same_dir(player.n, Vector2::new(0.0, -1.0)));
+        player.press(Direction::Down, &grid);
+        assert_eq!(player.dir, Some(Direction::Down));
+    }
+
+    #[test]
+    fn reported_seed_spawns_on_a_wall_and_can_dash_down() {
+        use crate::level::Level;
+
+        let level = Level::generate(0x6B02_0FF4, 1);
+        let mut player = Player::new(level.spawn, &level.grid);
+
+        assert!(same_dir(player.n, Vector2::new(1.0, 0.0)));
+        assert_ne!(
+            level.grid.slide_target(level.spawn, Direction::Down),
+            level.spawn
+        );
+        player.press(Direction::Down, &level.grid);
+        assert_eq!(player.dir, Some(Direction::Down));
     }
 }

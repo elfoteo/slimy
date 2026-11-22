@@ -148,6 +148,11 @@ impl Grates {
             .is_some_and(|grate| grate.faces.contains(impact_face))
     }
 
+    /// Whether a wall cell already carries a grate.
+    pub fn contains(&self, wall: (i32, i32)) -> bool {
+        self.traps.contains_key(&wall)
+    }
+
     fn has_face(&self, wall: (i32, i32), face: Direction) -> bool {
         self.is_fatal(wall, face)
     }

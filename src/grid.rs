@@ -94,13 +94,13 @@ pub struct SpikeFaces {
 }
 
 impl SpikeFaces {
-    /// Faces that touch open floor.
+    /// Faces that touch open floor (Air or idle Puffer).
     pub fn around(ctx: &TileContext) -> Self {
         Self {
-            up: ctx.neighbor_is_air(Direction::Up),
-            down: ctx.neighbor_is_air(Direction::Down),
-            left: ctx.neighbor_is_air(Direction::Left),
-            right: ctx.neighbor_is_air(Direction::Right),
+            up: ctx.neighbor_is_open(Direction::Up),
+            down: ctx.neighbor_is_open(Direction::Down),
+            left: ctx.neighbor_is_open(Direction::Left),
+            right: ctx.neighbor_is_open(Direction::Right),
         }
     }
 
@@ -201,9 +201,22 @@ impl<'a> TileContext<'a> {
             .map(|cell| cell.kind)
     }
 
-    /// Whether the neighbouring cell in `dir` is open floor.
+    /// Whether the neighbouring cell in `dir` is strictly `Air` (no puffer).
+    #[allow(dead_code)]
     pub fn neighbor_is_air(&self, dir: Direction) -> bool {
         self.neighbor(dir) == Some(CellType::Air)
+    }
+
+    /// Whether the neighbouring cell in `dir` is open walkable floor.
+    ///
+    /// Returns `true` for both `Air` and `Puffer` cells. Use this for outline
+    /// and spike-face logic so that walls next to a puffer cell still draw
+    /// their border correctly.
+    pub fn neighbor_is_open(&self, dir: Direction) -> bool {
+        matches!(
+            self.neighbor(dir),
+            Some(CellType::Air) | Some(CellType::Puffer)
+        )
     }
 
     /// Fills a rectangle expressed in 16x16 texture coordinates.
@@ -445,16 +458,21 @@ struct WallBorderMask {
 
 impl WallBorderMask {
     fn around(ctx: &TileContext) -> Self {
-        let air = |dx: i32, dy: i32| ctx.kind_at(dx, dy) == Some(CellType::Air);
+        // Open floor includes Puffer cells: a wall bordering a puffer tile
+        // must still draw its outline, since the puffer is walkable floor.
+        let open = |dx: i32, dy: i32| matches!(
+            ctx.kind_at(dx, dy),
+            Some(CellType::Air) | Some(CellType::Puffer)
+        );
         Self {
-            up: ctx.neighbor_is_air(Direction::Up),
-            down: ctx.neighbor_is_air(Direction::Down),
-            left: ctx.neighbor_is_air(Direction::Left),
-            right: ctx.neighbor_is_air(Direction::Right),
-            up_left: air(-1, -1),
-            up_right: air(1, -1),
-            down_left: air(-1, 1),
-            down_right: air(1, 1),
+            up:         ctx.neighbor_is_open(Direction::Up),
+            down:       ctx.neighbor_is_open(Direction::Down),
+            left:       ctx.neighbor_is_open(Direction::Left),
+            right:      ctx.neighbor_is_open(Direction::Right),
+            up_left:    open(-1, -1),
+            up_right:   open(1,  -1),
+            down_left:  open(-1,  1),
+            down_right: open(1,   1),
         }
     }
 }
@@ -501,29 +519,24 @@ fn draw_wall_borders(d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
 
     // Only fill a diagonal corner when neither orthogonal side is already
     // outlined; otherwise the L above has already mitred that corner.
+    // The 2×2 patch is filled with `inner` first, then the extreme corner
+    // pixel is painted `outer` on top. This keeps the bright anchor visible
+    // while making the surrounding area symmetric instead of an asymmetric L.
     if mask.up_left && !mask.up && !mask.left {
+        ctx.fill(d, 0.0, 0.0, 2.0 * step, 2.0 * step, inner);
         ctx.fill(d, 0.0, 0.0, step, step, outer);
-        ctx.fill(d, step, 0.0, step, step, inner);
-        ctx.fill(d, 0.0, step, step, step, inner);
-        ctx.fill(d, step, step, step, step, inner);
     }
     if mask.up_right && !mask.up && !mask.right {
+        ctx.fill(d, size - 2.0 * step, 0.0, 2.0 * step, 2.0 * step, inner);
         ctx.fill(d, size - step, 0.0, step, step, outer);
-        ctx.fill(d, size - 2.0 * step, 0.0, step, step, inner);
-        ctx.fill(d, size - step, step, step, step, inner);
-        ctx.fill(d, size - 2.0 * step, step, step, step, inner);
     }
     if mask.down_left && !mask.down && !mask.left {
+        ctx.fill(d, 0.0, size - 2.0 * step, 2.0 * step, 2.0 * step, inner);
         ctx.fill(d, 0.0, size - step, step, step, outer);
-        ctx.fill(d, step, size - step, step, step, inner);
-        ctx.fill(d, 0.0, size - 2.0 * step, step, step, inner);
-        ctx.fill(d, step, size - 2.0 * step, step, step, inner);
     }
     if mask.down_right && !mask.down && !mask.right {
+        ctx.fill(d, size - 2.0 * step, size - 2.0 * step, 2.0 * step, 2.0 * step, inner);
         ctx.fill(d, size - step, size - step, step, step, outer);
-        ctx.fill(d, size - 2.0 * step, size - step, step, step, inner);
-        ctx.fill(d, size - step, size - 2.0 * step, step, step, inner);
-        ctx.fill(d, size - 2.0 * step, size - 2.0 * step, step, step, inner);
     }
 }
 

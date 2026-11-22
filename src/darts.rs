@@ -237,6 +237,16 @@ fn is_air(grid: &Grid, cell: (i32, i32)) -> bool {
         .is_some_and(|tile| tile.kind == CellType::Air)
 }
 
+/// Whether `cell` is open walkable floor (Air or idle Puffer).
+///
+/// Used for turret frame placement: the frame's outer edge must sit at the
+/// tile boundary when a neighbour is walkable, matching the wall border that
+/// the neighbouring floor tile already draws against the wall face.
+fn is_open(grid: &Grid, cell: (i32, i32)) -> bool {
+    grid.cell(cell.0, cell.1)
+        .is_some_and(|tile| matches!(tile.kind, CellType::Air | CellType::Puffer))
+}
+
 /// Whether a dart may occupy `cell`. An expanded puffer's 3x3 area behaves like
 /// a solid tile for projectiles even though the grid cells underneath are air.
 fn dart_passable(grid: &Grid, puffers: &Puffers, cell: (i32, i32)) -> bool {
@@ -250,6 +260,7 @@ fn dir_vector(dir: Direction) -> Vec2 {
 
 /// Sides of a right-facing sprite, in screen directions. Local `+y` is the
 /// firing direction turned clockwise, so local top is the left-hand neighbour.
+#[allow(dead_code)]
 fn local_sides(dir: Direction) -> (Direction, Direction) {
     match dir {
         Direction::Right => (Direction::Up, Direction::Down),
@@ -359,20 +370,14 @@ impl FacingArt<'_> {
     }
 }
 
-/// Two-step frame around a turret's carved mouth.
+/// The carved mouth/cavity of a dart turret.
 ///
-/// An air-facing side starts at the tile edge so the outline continues the
-/// neighbouring wall's border. A side against another solid tile keeps the
-/// frame one texel inside, leaving a clean join against the masonry. The front
-/// is always open for the dart lane.
+/// The cavity is centered in the tile (y = 2..13, 12 texels tall), leaving
+/// 2 texels on top and bottom so the air-facing wall double outline
+/// drawn by [`draw_wall_borders`] runs continuously across the tile.
+/// Solid wall joins remain clean masonry without broken frame lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TurretFrame {
-    back_outer: i32,
-    back_inner: i32,
-    top_outer: i32,
-    top_inner: i32,
-    bottom_outer: i32,
-    bottom_inner: i32,
     cavity_x: i32,
     cavity_y: i32,
     cavity_w: i32,
@@ -381,32 +386,21 @@ struct TurretFrame {
 
 impl TurretFrame {
     fn around(grid: &Grid, cell: (i32, i32), dir: Direction) -> Self {
-        let air = |d: Direction| {
+        let open = |d: Direction| {
             let (dx, dy) = d.delta();
-            is_air(grid, (cell.0 + dx, cell.1 + dy))
+            is_open(grid, (cell.0 + dx, cell.1 + dy))
         };
-        let (top, bottom) = local_sides(dir);
 
-        let back_outer = if air(dir.opposite()) { 0 } else { 3 };
-        let top_outer = if air(top) { 0 } else { 1 };
-        let bottom_outer = if air(bottom) { 15 } else { 14 };
-        let back_inner = back_outer + 1;
-        let top_inner = top_outer + 1;
-        let bottom_inner = bottom_outer - 1;
-        let cavity_x = back_outer + 2;
-        let cavity_y = top_outer + 2;
+        let cavity_x = if open(dir.opposite()) { 2 } else { 3 };
+        let cavity_y = 2;
+        let cavity_w = 16 - cavity_x;
+        let cavity_h = 12;
 
         Self {
-            back_outer,
-            back_inner,
-            top_outer,
-            top_inner,
-            bottom_outer,
-            bottom_inner,
             cavity_x,
             cavity_y,
-            cavity_w: 16 - cavity_x,
-            cavity_h: bottom_outer - cavity_y - 1,
+            cavity_w,
+            cavity_h,
         }
     }
 }
@@ -442,54 +436,10 @@ fn draw_turret(
     let blink = (time * (6.0 + 16.0 * charge)).floor() as i64 % 2 == 1;
     let frame = TurretFrame::around(grid, cell, turret.dir);
 
-    // Carved fang slit. Air-facing sides use the very same two-step wall border
-    // as the neighbouring tiles; sides against masonry keep the frame inside
-    // the cell. The front edge stays open for the dart lane. Gray 30 is the
-    // reference's CAV step: at the game's green hue it is exactly #0A3B08.
-    let wall_outer = hue.tint_wall_outline();
-    let wall_inner = hue.tint_wall_outline_inner();
-    facing.rect(
-        frame.back_outer,
-        frame.top_outer,
-        16 - frame.back_outer,
-        1,
-        wall_outer,
-    );
-    facing.rect(
-        frame.back_outer,
-        frame.bottom_outer,
-        16 - frame.back_outer,
-        1,
-        wall_outer,
-    );
-    facing.rect(
-        frame.back_outer,
-        frame.top_outer,
-        1,
-        frame.bottom_outer - frame.top_outer + 1,
-        wall_outer,
-    );
-    facing.rect(
-        frame.back_inner,
-        frame.top_inner,
-        16 - frame.back_inner,
-        1,
-        wall_inner,
-    );
-    facing.rect(
-        frame.back_inner,
-        frame.bottom_inner,
-        16 - frame.back_inner,
-        1,
-        wall_inner,
-    );
-    facing.rect(
-        frame.back_inner,
-        frame.top_inner,
-        1,
-        frame.bottom_inner - frame.top_inner + 1,
-        wall_inner,
-    );
+    // Carved fang slit. Air-facing sides keep the continuous two-step wall border
+    // drawn by draw_wall_borders in grid.rs. The cavity itself is carved into
+    // the masonry and sits cleanly between y = 2..13 without truncating
+    // or interrupting any adjacent wall outlines.
     facing.rect(
         frame.cavity_x,
         frame.cavity_y,
@@ -513,10 +463,10 @@ fn draw_turret(
     };
     let shadow = hue.tint_hazard(3);
 
-    // Three mirrored fangs. Only the outermost row is a bare tooth tip; the
+    // Three mirrored fangs/ribs. Only the outermost row is a bare tooth tip; the
     // other rows get a darker tooth on either side.
     for k in 0..3 {
-        let cx = 6 + 4 * k;
+        let cx = 5 + 4 * k;
         for r in 0..rows {
             let tip = r == rows - 1;
             let top = frame.cavity_y + r;
@@ -661,26 +611,21 @@ mod tests {
 
         let frame = TurretFrame::around(&grid, (1, 1), Direction::Up);
 
-        // The air-facing left side is the sprite's local top; its outer step
-        // starts on the tile edge, exactly where the adjacent wall's border is.
-        assert_eq!(frame.top_outer, 0);
-        assert_eq!(frame.top_inner, 1);
-
-        // The right and bottom neighbours are solid, so those steps stay one
-        // texel inside the masonry instead of drawing a false edge on it.
-        assert_eq!(frame.bottom_outer, 14);
-        assert_eq!(frame.back_outer, 3);
-
-        // Local top maps to the screen's left edge, and local back to the row
-        // just above the wall below the shooter.
-        assert_eq!(
-            rotate_turret_rect(Direction::Up, frame.back_outer, frame.top_outer, 1, 15),
-            (0, 12, 15, 1)
+        // The cavity is centered in the tile and leaves 2 texels on air-facing sides
+        // so draw_wall_borders draws the full continuous wall double outline.
+        let (x, y, w, h) = rotate_turret_rect(
+            Direction::Up,
+            frame.cavity_x,
+            frame.cavity_y,
+            frame.cavity_w,
+            frame.cavity_h,
         );
-        assert_eq!(
-            rotate_turret_rect(Direction::Up, frame.back_outer, frame.top_outer, 13, 1),
-            (0, 0, 1, 13)
-        );
+        // On the left (screen x=0..1), 2 texels remain for the double outline.
+        assert_eq!(x, 2);
+        assert_eq!(w, 12);
+        // Front is open to fire along the corridor (y=0).
+        assert_eq!(y, 0);
+        assert_eq!(h, 13);
     }
 
     #[test]

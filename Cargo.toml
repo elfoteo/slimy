@@ -3,6 +3,16 @@ name = "dotm"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["android-lib"]
+
+[lib]
+name = "dotm"
+# The game itself is a normal library shared by desktop and web binaries.
+# Android's NativeActivity loads a separate thin `cdylib` crate in
+# `android-lib/`, so wasm builds do not have to compile a side module.
+crate-type = ["rlib"]
+
 [dependencies]
 raylib = "6.0"
 

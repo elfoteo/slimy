@@ -1,0 +1,8 @@
+{
+  global:
+    main;
+    android_main;
+    ANativeActivity_onCreate;
+  local:
+    *;
+};

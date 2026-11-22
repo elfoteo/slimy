@@ -115,7 +115,7 @@ pub trait Renderer {
     /// Draws a filled rectangle.
     fn rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: Color);
 
-    /// Draws default-font text with its baseline at `(x, y)`.
+    /// Draws default-font text with its top-left at `(x, y)`.
     fn text(&mut self, text: &str, x: f32, y: f32, size: i32, color: Color);
 
     /// Width of `text` in the same coordinate space used by [`Renderer::text`].

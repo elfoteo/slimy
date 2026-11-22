@@ -9,14 +9,14 @@ use crate::render::Rect;
 use crate::render::{Color, Renderer, Vec2};
 
 /// Seconds between shots from one turret.
-pub const FIRE_INTERVAL: f32 = 2.0;
+pub const FIRE_INTERVAL: f32 = 3.0;
 /// Seconds a turret glows before releasing a dart.
 pub const CHARGE_TIME: f32 = 0.5;
 /// Dart speed in cells per second. Matching the player means a dashing player
 /// can never close the gap on a dart already in flight.
 pub const DART_SPEED: f32 = CELLS_PER_SECOND;
 /// Longest corridor a turret may watch. At 30 cells/s the player crosses it in
-/// exactly half of [`FIRE_INTERVAL`], which is the generation safety limit.
+/// one second, comfortably inside half of [`FIRE_INTERVAL`].
 pub const MAX_FREE_TILES: i32 = 30;
 /// Minimum open tiles in front of a turret. One would leave the dart appearing
 /// on top of the player with no room to read its direction.
@@ -366,9 +366,10 @@ mod tests {
     }
 
     #[test]
-    fn longest_corridor_is_half_the_fire_interval() {
-        // The player moves 30 cells/s, so 30 cells take one second.
-        assert!((MAX_FREE_TILES as f32 / 30.0 - FIRE_INTERVAL * 0.5).abs() < f32::EPSILON);
+    fn longest_corridor_is_shorter_than_half_the_fire_interval() {
+        // The player moves 30 cells/s, so 30 cells take one second. A turret
+        // must never be able to fire twice while the player crosses its lane.
+        assert!(MAX_FREE_TILES as f32 / 30.0 <= FIRE_INTERVAL * 0.5);
     }
 
     #[test]
@@ -377,10 +378,10 @@ mod tests {
         grid.set(5, 0, CellType::Wall);
         let mut darts = Darts::new(HashMap::from([((0, 0), Direction::Right)]));
 
-        // The turret fires after two seconds; the dart then reaches the wall
+        // The turret fires after its interval; the dart then reaches the wall
         // at x=5 shortly afterwards.
         darts.update(
-            2.5,
+            FIRE_INTERVAL + 0.5,
             Vec2::new(-1000.0, -1000.0),
             &grid,
             &Puffers::new(&grid, 0),
@@ -415,7 +416,7 @@ mod tests {
         assert!(puffers.blocks_projectile((4, 1)));
 
         let mut darts = Darts::new(HashMap::from([((0, 1), Direction::Right)]));
-        darts.update(2.5, away, &grid, &puffers, true);
+        darts.update(FIRE_INTERVAL + 0.5, away, &grid, &puffers, true);
 
         assert!(!darts.bursts.is_empty());
         assert!(darts.darts.is_empty());
@@ -428,7 +429,13 @@ mod tests {
 
         // After firing, the dart's segment passes through the player at x=3.
         let player = grid.cell_center((3, 0));
-        let killed = darts.update(2.3, player, &grid, &Puffers::new(&grid, 0), true);
+        let killed = darts.update(
+            FIRE_INTERVAL + 0.3,
+            player,
+            &grid,
+            &Puffers::new(&grid, 0),
+            true,
+        );
 
         assert!(killed);
         assert!(darts.darts.is_empty(), "the dart should stop on the player");
@@ -448,10 +455,16 @@ mod tests {
         let mut darts = Darts::new(HashMap::from([((0, 0), Direction::Right)]));
         let away = Vec2::new(-1000.0, -1000.0);
 
-        // The charge window opens at 1.5s; the shot itself is at 2.0s.
-        darts.update(1.5, away, &grid, &Puffers::new(&grid, 0), true);
+        // The charge window opens one charge-time before the shot.
+        darts.update(
+            FIRE_INTERVAL - CHARGE_TIME,
+            away,
+            &grid,
+            &Puffers::new(&grid, 0),
+            true,
+        );
         assert!(darts.darts.is_empty());
-        darts.update(0.5, away, &grid, &Puffers::new(&grid, 0), true);
+        darts.update(CHARGE_TIME, away, &grid, &Puffers::new(&grid, 0), true);
         assert_eq!(darts.darts.len(), 1);
     }
 

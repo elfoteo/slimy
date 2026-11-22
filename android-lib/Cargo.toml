@@ -1,0 +1,12 @@
+[package]
+name = "dotm-android"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "dotm"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+dotm = { path = ".." }

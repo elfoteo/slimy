@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
+use crate::MAX_VISIBLE_CELLS;
 use crate::coins::Coins;
 use crate::darts::{Darts, MAX_FREE_TILES, MIN_FREE_TILES};
 use crate::effects::Effects;
@@ -10,7 +11,6 @@ use crate::palette::Hue;
 use crate::puffer::Puffers;
 use crate::render::Vec2;
 use crate::spikes::Spikes;
-use crate::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 
 /// Size of the face grid used to grow the polyomino.
 const FACE_WIDTH: usize = 6;
@@ -37,10 +37,17 @@ const FACE_DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const HUE_X_DEGREES: f32 = 29.0;
 const HUE_Y_DEGREES: f32 = 17.0;
 
-/// Half the camera view in world pixels. A slide starts with no look-ahead, so
-/// this is how far a player can see when they decide which way to go.
-const VIEW_HALF_WIDTH: f32 = MIN_WINDOW_WIDTH as f32 * 0.5;
-const VIEW_HALF_HEIGHT: f32 = MIN_WINDOW_HEIGHT as f32 * 0.5;
+/// Extra cells of slack beyond the largest possible camera view. The camera can
+/// lead a slide and scale changes round at their thresholds, so generation is
+/// stricter than the literal 15-cell cap.
+const VIEW_MARGIN_CELLS: f32 = 2.0;
+
+/// Half the camera view generation must account for, in world pixels. A slide
+/// starts with no look-ahead, so this is how far a player can see when deciding
+/// which way to go. Large windows can reveal up to [`MAX_VISIBLE_CELLS`] cells
+/// per axis, not just the 368x448 minimum.
+const VIEW_HALF_WIDTH: f32 = (MAX_VISIBLE_CELLS + VIEW_MARGIN_CELLS) * CELL_SIZE * 0.5;
+const VIEW_HALF_HEIGHT: f32 = VIEW_HALF_WIDTH;
 
 type Point = (i32, i32);
 type Edge = (Point, Point);
@@ -52,8 +59,9 @@ type ImpactStarts = HashMap<(Point, Direction), Vec<Point>>;
 /// begins at `from`.
 ///
 /// The player cannot steer mid-slide, so pressing a direction is the only
-/// chance to notice a grate or a pufferfish centre before hitting it. Reserving
-/// half a cell of slack keeps the whole hazard tile inside the frame.
+/// chance to notice a grate or a pufferfish centre before hitting it. The view
+/// bound covers the largest upscaled window, and reserving half a cell keeps the
+/// whole hazard tile inside the frame.
 fn hazard_visible(from: Point, hazard: Point) -> bool {
     let dx = (hazard.0 - from.0).unsigned_abs() as f32 * CELL_SIZE;
     let dy = (hazard.1 - from.1).unsigned_abs() as f32 * CELL_SIZE;
@@ -2618,14 +2626,18 @@ mod tests {
     }
 
     #[test]
-    fn hazard_visibility_matches_the_camera_frame() {
+    fn hazard_visibility_covers_the_largest_upscaled_view() {
         let from = (10, 10);
+        let reach = (VIEW_HALF_WIDTH / CELL_SIZE - 0.5) as i32;
 
-        assert!(hazard_visible(from, (15, 16))); // five across, six down
-        assert!(hazard_visible(from, (10, 16)));
-        assert!(!hazard_visible(from, (16, 10))); // six across is off screen
-        assert!(!hazard_visible(from, (10, 17))); // seven down is off screen
-        assert!(!hazard_visible(from, (4, 10)));
+        const {
+            assert!(VIEW_HALF_WIDTH >= MAX_VISIBLE_CELLS * CELL_SIZE * 0.5);
+        }
+        assert!(hazard_visible(from, (from.0 + reach, from.1)));
+        assert!(hazard_visible(from, (from.0, from.1 + reach)));
+        assert!(!hazard_visible(from, (from.0 + reach + 1, from.1)));
+        assert!(!hazard_visible(from, (from.0, from.1 + reach + 1)));
+        assert!(!hazard_visible(from, (from.0 - reach - 1, from.1)));
     }
 
     #[test]

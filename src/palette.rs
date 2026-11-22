@@ -6,6 +6,12 @@ use crate::render::Color;
 /// by multiplying a gray value when something is drawn.
 pub type Gray = u8;
 
+/// The reference's seven-step hazard ramp. The HTML tints these grays through
+/// an HSL lookup table rather than a plain RGB multiply, so the dark fang and
+/// projectile steps stay saturated hues instead of reading as black. Wall and
+/// turret outlines use steps 3 and 5 from this same ramp.
+pub const HAZARD_GRAYS: [Gray; 7] = [12, 38, 64, 104, 136, 164, 192];
+
 /// Brightness of the six parts of the puffer sprite.
 #[derive(Clone, Copy, Debug)]
 pub struct FishGrays {
@@ -25,9 +31,11 @@ pub struct FishGrays {
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub background: Gray,
-    /// Outer step of the air-facing outline (next to the floor).
+    /// Outer step of the air-facing outline (next to the floor). This is
+    /// hazard-ramp step 5, not a plain multiplicative gray.
     pub wall_outline: Gray,
-    /// Inner step of the same outline, kept grayer for depth.
+    /// Inner step of the same outline, kept grayer for depth. This is
+    /// hazard-ramp step 3.
     pub wall_outline_inner: Gray,
     /// Six gray steps for the jelly sprite: outline/pupils, four body shades,
     /// glint. The body steps stay bright because tinting is multiplicative;
@@ -51,21 +59,23 @@ pub struct Palette {
 
     pub grate_light: Gray,
     pub grate_shadow: Gray,
+    /// Grate frames keep their original plain-tinted white edge; they are not
+    /// part of the wall/hazard outline ramp.
+    pub grate_frame: Gray,
     pub spike_body: Gray,
     pub spike_highlight: Gray,
     pub spike_slot: Gray,
     pub spike_warning: Gray,
 
-    pub dart_outline: Gray,
-    pub dart_body: Gray,
-    pub dart_barrel: Gray,
-    pub dart_charge: Gray,
+    /// HUD panel drop shadow. Kept separate from the hazard ramp now that the
+    /// darts use the reference's tinted palette.
+    pub hud_shadow: Gray,
 }
 
 pub const PALETTE: Palette = Palette {
     background: 0,
-    wall_outline: 255,
-    wall_outline_inner: 150,
+    wall_outline: HAZARD_GRAYS[5],
+    wall_outline_inner: HAZARD_GRAYS[3],
     jelly: [70, 165, 195, 225, 245, 255],
     gem_light: 250,
     gem_shadow: 145,
@@ -104,15 +114,13 @@ pub const PALETTE: Palette = Palette {
 
     grate_light: 240,
     grate_shadow: 150,
+    grate_frame: 255,
     spike_body: 135,
     spike_highlight: 255,
     spike_slot: 45,
     spike_warning: 225,
 
-    dart_outline: 60,
-    dart_body: 200,
-    dart_barrel: 130,
-    dart_charge: 255,
+    hud_shadow: 60,
 };
 
 /// The current colour tint, stored as an RGB multiplier for palette grays.
@@ -178,10 +186,68 @@ impl Hue {
             alpha,
         )
     }
+
+    /// Reference-style tint for one step of [`HAZARD_GRAYS`].
+    ///
+    /// The HTML's `lutFor(h)` shifts hue, saturation and lightness with the
+    /// gray value. Using it for darts keeps their darkest outline a coloured
+    /// edge rather than the near-black a plain multiply produces.
+    ///
+    /// # Panics
+    /// Panics in debug builds if `step` is outside `0..HAZARD_GRAYS.len()`.
+    pub fn tint_hazard(self, step: usize) -> Color {
+        self.tint_hazard_gray(HAZARD_GRAYS[step])
+    }
+
+    /// Reference-style tint for an arbitrary gray, used by the turret slit that
+    /// sits between the hazard-ramp steps.
+    pub fn tint_hazard_gray(self, gray: Gray) -> Color {
+        let t = gray as f32 / 255.0;
+        let hue = self.degrees as f32 + (t - 0.5) * 40.0;
+        let saturation = 0.8 - 0.25 * t;
+        let lightness = 0.06 + 0.6 * t;
+        hsl_to_rgb(hue, saturation, lightness)
+    }
+
+    /// Bright outer step of an air-facing outline. Uses the reference ramp so
+    /// the line stays a muted cyan/green instead of the pure hue at gray 255.
+    pub fn tint_wall_outline(self) -> Color {
+        self.tint_hazard_gray(PALETTE.wall_outline)
+    }
+
+    /// Darker inner step of an air-facing outline.
+    pub fn tint_wall_outline_inner(self) -> Color {
+        self.tint_hazard_gray(PALETTE.wall_outline_inner)
+    }
 }
 
 fn multiply(gray: Gray, channel: u8) -> u8 {
     ((gray as u16 * channel as u16 + 127) / 255) as u8
+}
+
+/// Standard HSL-to-RGB conversion, matching the reference tinter's colour
+/// ramp. Hue is in degrees; saturation and lightness are `0..=1`.
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> Color {
+    let h = hue.rem_euclid(360.0) / 60.0;
+    let c = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = lightness - c * 0.5;
+
+    let (r, g, b) = match h as u8 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+
+    Color::new(
+        ((r + m) * 255.0).round() as u8,
+        ((g + m) * 255.0).round() as u8,
+        ((b + m) * 255.0).round() as u8,
+        255,
+    )
 }
 
 #[cfg(test)]
@@ -208,6 +274,26 @@ mod tests {
                 160
             )
         );
+    }
+
+    #[test]
+    fn hazard_outline_keeps_the_hue_instead_of_going_black() {
+        // The reference HSL ramp maps its darkest hazard gray at hue 140 to a
+        // dark green, not the near-black a multiplicative tint would produce.
+        let color = Hue::from_degrees(140.0).tint_hazard(0);
+        assert_eq!((color.r, color.g, color.b), (5, 40, 6));
+        assert!(color.g > color.r && color.g > color.b);
+    }
+
+    #[test]
+    fn wall_outline_steps_use_the_hazard_ramp_colours() {
+        // At the cyan room hue these are the reference's #29AFBA and #17847B,
+        // rather than the plain-multiplied #00FFFB and #009694 they replace.
+        let hue = Hue::from_degrees(179.0);
+        let outer = hue.tint_wall_outline();
+        let inner = hue.tint_wall_outline_inner();
+        assert_eq!((outer.r, outer.g, outer.b), (0x29, 0xAF, 0xBA));
+        assert_eq!((inner.r, inner.g, inner.b), (0x17, 0x84, 0x7B));
     }
 
     #[test]

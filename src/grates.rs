@@ -39,7 +39,7 @@ fn grate_frame_gray(v: i32, u: i32, ends: GrateFrameEnds, size: i32) -> Gray {
         dark_rows && ((!ends.joins_low && u == 0) || (!ends.joins_high && u == size - 1));
 
     if top_edge || bottom_edge || side_edge {
-        PALETTE.wall_outline
+        PALETTE.grate_frame
     } else {
         grate_section_gray(v)
     }
@@ -559,17 +559,17 @@ mod tests {
         assert_eq!(grate_frame_gray(0, 8, joined, size), PALETTE.grate_light);
         assert_eq!(
             grate_frame_gray(GRATE_SECTION_TEXELS - 1, 8, joined, size),
-            PALETTE.wall_outline
+            PALETTE.grate_frame
         );
         assert_eq!(
             grate_frame_gray(depth, 8, joined, size),
-            PALETTE.wall_outline
+            PALETTE.grate_frame
         );
 
         let low_cap = ends(false, true);
         assert_eq!(
             grate_frame_gray(GRATE_SECTION_TEXELS, 0, low_cap, size),
-            PALETTE.wall_outline
+            PALETTE.grate_frame
         );
         assert_eq!(
             grate_frame_gray(GRATE_SECTION_TEXELS, 1, low_cap, size),
@@ -582,7 +582,7 @@ mod tests {
         let high_cap = ends(true, false);
         assert_eq!(
             grate_frame_gray(GRATE_DEPTH_TEXELS as i32 - 1, size - 1, high_cap, size),
-            PALETTE.wall_outline
+            PALETTE.grate_frame
         );
     }
 

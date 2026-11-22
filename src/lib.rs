@@ -357,7 +357,7 @@ pub fn run() {
                 level.spikes.draw(r, &level.grid, time, hue);
                 level.puffers.draw(r, &level.grid, hue);
                 level.grates.draw(r, &level.grid, hue);
-                level.darts.draw(r, &level.grid, hue);
+                level.darts.draw(r, &level.grid, hue, time);
                 level.effects.draw(r, hue);
             });
         }
@@ -526,7 +526,7 @@ fn draw_death_overlay(
 fn draw_hud_panel(d: &mut dyn Renderer, width_px: i32, height_px: i32, hue: Hue, texel: f32) {
     let black = hue.tint(PALETTE.background);
     let edge = hue.tint(PALETTE.hud_score);
-    let shadow = hue.tint(PALETTE.dart_outline);
+    let shadow = hue.tint(PALETTE.hud_shadow);
 
     // Work in design texels, exactly like the HUD coin, then scale every rect
     // to real window pixels. This keeps the plate crisp at any game upscale.

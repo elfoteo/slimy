@@ -468,8 +468,8 @@ fn draw_wall_borders(d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
     let size = TILE_TEXTURE_SIZE;
     let step = AIR_BORDER_STEP_TEXELS;
     let mask = WallBorderMask::around(ctx);
-    let outer = hue.tint(PALETTE.wall_outline);
-    let inner = hue.tint(PALETTE.wall_outline_inner);
+    let outer = hue.tint_wall_outline();
+    let inner = hue.tint_wall_outline_inner();
 
     // Inner step first: the outer step is drawn on top so convex corners keep
     // their bright L instead of being clipped by the grayer band.

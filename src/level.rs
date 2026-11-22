@@ -1,8 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use raylib::prelude::*;
-
 use crate::coins::Coins;
 use crate::darts::{Darts, MAX_FREE_TILES, MIN_FREE_TILES};
 use crate::effects::Effects;
@@ -10,6 +8,7 @@ use crate::grates::{GrateFaces, Grates};
 use crate::grid::{CELL_SIZE, CellType, Direction, Grid};
 use crate::palette::Hue;
 use crate::puffer::Puffers;
+use crate::render::Vec2;
 use crate::spikes::Spikes;
 use crate::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 
@@ -2005,7 +2004,7 @@ fn build_grid(cells: &HashSet<Point>) -> Grid {
     let width = (max_x + 2) as usize;
     let height = (max_y + 2) as usize;
 
-    let mut grid = Grid::filled(width, height, CellType::Wall, Vector2::new(0.0, 0.0));
+    let mut grid = Grid::filled(width, height, CellType::Wall, Vec2::new(0.0, 0.0));
 
     for &(x, y) in cells {
         debug_assert!(x >= 1 && y >= 1, "layouts keep a left/top wall margin");
@@ -2356,7 +2355,7 @@ mod tests {
     #[test]
     fn placement_uses_corner_and_full_wall_cases() {
         for seed in 0..16u64 {
-            let mut grid = Grid::filled(12, 12, CellType::Wall, Vector2::new(0.0, 0.0));
+            let mut grid = Grid::filled(12, 12, CellType::Wall, Vec2::new(0.0, 0.0));
             let rooms = [
                 Room {
                     x: 1,
@@ -2788,7 +2787,7 @@ mod tests {
 
     #[test]
     fn active_grate_faces_remove_fatal_slides_from_the_safe_graph() {
-        let mut grid = Grid::filled(9, 3, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(9, 3, CellType::Wall, Vec2::new(0.0, 0.0));
         for x in 1..=7 {
             grid.set(x, 1, CellType::Air);
         }
@@ -2927,7 +2926,7 @@ mod tests {
 
     #[test]
     fn placement_skips_unreachable_puffer_areas() {
-        let mut grid = Grid::filled(16, 8, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(16, 8, CellType::Wall, Vec2::new(0.0, 0.0));
 
         // A reachable corridor: the player slides along its top and bottom
         // rows, so the puffer zones near its centre are hittable.

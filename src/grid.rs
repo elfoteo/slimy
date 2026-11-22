@@ -1,9 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::RangeInclusive;
 
-use raylib::prelude::*;
-
 use crate::palette::{Gray, Hue, PALETTE};
+use crate::render::{Color, Rect, Renderer, Vec2};
 
 pub const CELL_SIZE: f32 = 32.0;
 
@@ -208,14 +207,12 @@ impl<'a> TileContext<'a> {
     }
 
     /// Fills a rectangle expressed in 16x16 texture coordinates.
-    fn fill(&self, d: &mut impl RaylibDraw, x: f32, y: f32, w: f32, h: f32, color: Color) {
-        d.draw_rectangle_rec(
-            Rectangle::new(
-                self.left + x * TILE_SCALE,
-                self.top + y * TILE_SCALE,
-                w * TILE_SCALE,
-                h * TILE_SCALE,
-            ),
+    fn fill(&self, d: &mut dyn Renderer, x: f32, y: f32, w: f32, h: f32, color: Color) {
+        d.rect(
+            self.left + x * TILE_SCALE,
+            self.top + y * TILE_SCALE,
+            w * TILE_SCALE,
+            h * TILE_SCALE,
             color,
         );
     }
@@ -227,7 +224,7 @@ impl<'a> TileContext<'a> {
 /// The caller can place the base outside `0..16` to draw spikes that extend
 /// into a neighbouring cell.
 pub fn draw_spike_triangles(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     ctx: &TileContext,
     dir: Direction,
     bases: &[(f32, f32)],
@@ -241,7 +238,7 @@ pub fn draw_spike_triangles(
 }
 
 fn fill_triangle(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     ctx: &TileContext,
     dir: Direction,
     base: (f32, f32),
@@ -330,7 +327,7 @@ pub struct PufferTile;
 pub struct DartTile;
 
 impl AirTile {
-    pub fn draw(d: &mut impl RaylibDraw, ctx: &TileContext, hue: Hue) {
+    pub fn draw(d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
         ctx.fill(
             d,
             0.0,
@@ -343,7 +340,7 @@ impl AirTile {
 }
 
 impl WallTile {
-    pub fn draw(d: &mut impl RaylibDraw, ctx: &TileContext) {
+    pub fn draw(d: &mut dyn Renderer, ctx: &TileContext) {
         ctx.fill(
             d,
             0.0,
@@ -356,7 +353,7 @@ impl WallTile {
 }
 
 impl SpikeTile {
-    pub fn draw(d: &mut impl RaylibDraw, ctx: &TileContext, hue: Hue) {
+    pub fn draw(d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
         // Spike blocks are wall blocks with tinted teeth, so they blend into
         // the surrounding masonry instead of reading as a different material.
         ctx.fill(
@@ -402,14 +399,14 @@ impl SpikeTile {
 }
 
 impl PufferTile {
-    pub fn draw(d: &mut impl RaylibDraw, ctx: &TileContext, hue: Hue) {
+    pub fn draw(d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
         // The hazard is announced by the fish itself, not by a different floor.
         AirTile::draw(d, ctx, hue);
     }
 }
 
 impl DartTile {
-    pub fn draw(d: &mut impl RaylibDraw, ctx: &TileContext) {
+    pub fn draw(d: &mut dyn Renderer, ctx: &TileContext) {
         // Same masonry as a wall; the dart layer draws the gun on top.
         WallTile::draw(d, ctx);
     }
@@ -417,7 +414,7 @@ impl DartTile {
 
 impl CellType {
     /// Draws this cell's tile using a read-only view of its neighbours.
-    pub fn draw(self, d: &mut impl RaylibDraw, ctx: &TileContext, hue: Hue) {
+    pub fn draw(self, d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
         match self {
             CellType::Air => AirTile::draw(d, ctx, hue),
             CellType::Wall => WallTile::draw(d, ctx),
@@ -467,7 +464,7 @@ impl WallBorderMask {
 /// The step touching the floor uses the bright outline gray; the step behind
 /// it uses a grayer shade. Perpendicular steps meet as an L-shaped miter, and
 /// diagonal air cells get a 2x2 corner so the band stays continuous.
-fn draw_wall_borders(d: &mut impl RaylibDraw, ctx: &TileContext, hue: Hue) {
+fn draw_wall_borders(d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
     let size = TILE_TEXTURE_SIZE;
     let step = AIR_BORDER_STEP_TEXELS;
     let mask = WallBorderMask::around(ctx);
@@ -547,13 +544,13 @@ pub struct Grid {
     width: usize,
     height: usize,
     cells: Vec<Cell>,
-    origin: Vector2,
+    origin: Vec2,
 }
 
 impl Grid {
     /// Builds a grid from the hand-authored [`MAP`], positioned at `origin`.
     #[allow(dead_code)]
-    pub fn from_map(origin: Vector2) -> Self {
+    pub fn from_map(origin: Vec2) -> Self {
         let height = MAP.len();
         let width = MAP.first().map_or(0, |row| row.len());
         let mut cells = Vec::with_capacity(width * height);
@@ -577,7 +574,7 @@ impl Grid {
     }
 
     /// Builds a grid of `width` x `height` cells all containing `kind`.
-    pub fn filled(width: usize, height: usize, kind: CellType, origin: Vector2) -> Self {
+    pub fn filled(width: usize, height: usize, kind: CellType, origin: Vec2) -> Self {
         Self {
             width,
             height,
@@ -677,8 +674,8 @@ impl Grid {
     }
 
     /// Centre of a cell in pixel space.
-    pub fn cell_center(&self, cell: (i32, i32)) -> Vector2 {
-        Vector2::new(
+    pub fn cell_center(&self, cell: (i32, i32)) -> Vec2 {
+        Vec2::new(
             self.origin.x + (cell.0 as f32 + 0.5) * CELL_SIZE,
             self.origin.y + (cell.1 as f32 + 0.5) * CELL_SIZE,
         )
@@ -714,7 +711,7 @@ impl Grid {
     /// Draws only the cells that can touch `view`. Everything farther away is
     /// covered by the wall-coloured clear, so there is no need to issue draw
     /// calls for the thousands of off-screen tiles every frame.
-    pub fn draw(&self, d: &mut impl RaylibDraw, hue: Hue, view: Rectangle) {
+    pub fn draw(&self, d: &mut dyn Renderer, hue: Hue, view: Rect) {
         let xs = visible_cell_bounds(view.x, view.x + view.width, self.origin.x, self.width);
         let ys = visible_cell_bounds(view.y, view.y + view.height, self.origin.y, self.height);
 
@@ -752,7 +749,7 @@ mod tests {
 
     #[test]
     fn map_is_well_formed() {
-        let grid = Grid::from_map(Vector2::new(0.0, 0.0));
+        let grid = Grid::from_map(Vec2::new(0.0, 0.0));
         assert_eq!(grid.width(), MAP[0].len());
         assert_eq!(grid.height(), MAP.len());
 
@@ -776,7 +773,7 @@ mod tests {
 
     #[test]
     fn slide_only_stops_at_walls() {
-        let mut grid = Grid::filled(7, 3, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(7, 3, CellType::Wall, Vec2::new(0.0, 0.0));
         for x in 1..=5 {
             grid.set(x, 1, CellType::Air);
         }
@@ -793,7 +790,7 @@ mod tests {
 
     #[test]
     fn tile_context_can_query_neighbors_without_mutating_the_grid() {
-        let mut grid = Grid::filled(3, 3, CellType::Air, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(3, 3, CellType::Air, Vec2::new(0.0, 0.0));
         grid.set(1, 1, CellType::Wall);
         grid.set(2, 1, CellType::Spike);
 
@@ -831,7 +828,7 @@ mod tests {
         // bottom-right sees it diagonally while both orthogonal neighbours are
         // walls, so its top-left corner must be filled to connect the two
         // perpendicular borders that meet there.
-        let mut grid = Grid::filled(2, 2, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(2, 2, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(0, 0, CellType::Air);
 
         let ctx = TileContext {
@@ -851,7 +848,7 @@ mod tests {
 
     #[test]
     fn spike_faces_come_from_open_neighbours() {
-        let mut grid = Grid::filled(3, 3, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(1, 0, CellType::Air);
         grid.set(0, 1, CellType::Air);
 

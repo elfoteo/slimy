@@ -1,7 +1,6 @@
-use raylib::prelude::*;
-
 use crate::grid::TILE_SCALE;
 use crate::palette::{Gray, Hue, PALETTE};
+use crate::render::{Renderer, Vec2};
 
 /// Number of texel-sized motes in one lethal-hit burst.
 const BURST_PARTICLES: usize = 28;
@@ -34,8 +33,8 @@ pub struct Effects {
 }
 
 struct Particle {
-    pos: Vector2,
-    vel: Vector2,
+    pos: Vec2,
+    vel: Vec2,
     life: f32,
     max_life: f32,
     gray: Gray,
@@ -51,12 +50,12 @@ impl Effects {
     }
 
     /// Spawns the unified lethal-hit burst at a world-space position.
-    pub fn burst(&mut self, pos: Vector2) {
+    pub fn burst(&mut self, pos: Vec2) {
         self.spawn_burst(pos, None);
     }
 
     /// Spawns jelly-coloured motes for the player's death splat.
-    pub fn death_burst(&mut self, pos: Vector2) {
+    pub fn death_burst(&mut self, pos: Vec2) {
         for i in 0..DEATH_PARTICLES {
             let angle = self.rng.range(0.0, std::f32::consts::TAU);
             let speed = self.rng.range(40.0, 150.0);
@@ -66,7 +65,7 @@ impl Effects {
 
             self.spawn(
                 pos,
-                Vector2::new(angle.cos() * speed, angle.sin() * speed),
+                Vec2::new(angle.cos() * speed, angle.sin() * speed),
                 life,
                 gray,
                 size,
@@ -78,11 +77,11 @@ impl Effects {
     ///
     /// Dart impacts use this so the motes stay in the corridor instead of
     /// passing through the wall that stopped the projectile.
-    pub fn burst_in_cone(&mut self, pos: Vector2, direction: Vector2) {
+    pub fn burst_in_cone(&mut self, pos: Vec2, direction: Vec2) {
         self.spawn_burst(pos, Some(direction.y.atan2(direction.x)));
     }
 
-    fn spawn_burst(&mut self, pos: Vector2, cone: Option<f32>) {
+    fn spawn_burst(&mut self, pos: Vec2, cone: Option<f32>) {
         for i in 0..BURST_PARTICLES {
             let (angle, life) = match cone {
                 Some(base) => (
@@ -104,7 +103,7 @@ impl Effects {
             let size = self.rng.range(1.0, 3.0);
             self.spawn(
                 pos,
-                Vector2::new(angle.cos() * speed, angle.sin() * speed),
+                Vec2::new(angle.cos() * speed, angle.sin() * speed),
                 life,
                 gray,
                 size,
@@ -113,7 +112,7 @@ impl Effects {
     }
 
     /// Adds one mote to the shared particle list.
-    pub fn spawn(&mut self, pos: Vector2, vel: Vector2, life: f32, gray: Gray, size: f32) {
+    pub fn spawn(&mut self, pos: Vec2, vel: Vec2, life: f32, gray: Gray, size: f32) {
         self.particles.push(Particle {
             pos,
             vel,
@@ -135,7 +134,7 @@ impl Effects {
         self.particles.retain(|particle| particle.life > 0.0);
     }
 
-    pub fn draw(&self, d: &mut impl RaylibDraw, hue: Hue) {
+    pub fn draw(&self, d: &mut dyn Renderer, hue: Hue) {
         for particle in &self.particles {
             let t = (particle.life / particle.max_life).clamp(0.0, 1.0);
             let alpha = (255.0 * t) as u8;
@@ -143,8 +142,11 @@ impl Effects {
                 .round()
                 .max(1.0);
 
-            d.draw_rectangle_rec(
-                Rectangle::new(particle.pos.x.round(), particle.pos.y.round(), size, size),
+            d.rect(
+                particle.pos.x.round(),
+                particle.pos.y.round(),
+                size,
+                size,
                 hue.tint_alpha(particle.gray, alpha),
             );
         }
@@ -185,7 +187,7 @@ mod tests {
     #[test]
     fn burst_only_creates_pixel_motes() {
         let mut effects = Effects::new(1);
-        effects.burst(Vector2::new(10.0, 20.0));
+        effects.burst(Vec2::new(10.0, 20.0));
 
         assert_eq!(effects.particles.len(), BURST_PARTICLES);
         assert!(
@@ -199,7 +201,7 @@ mod tests {
     #[test]
     fn death_burst_uses_the_jelly_shades() {
         let mut effects = Effects::new(1);
-        effects.death_burst(Vector2::new(5.0, 6.0));
+        effects.death_burst(Vec2::new(5.0, 6.0));
 
         assert_eq!(effects.particles.len(), DEATH_PARTICLES);
         assert!(
@@ -214,7 +216,7 @@ mod tests {
     fn cone_burst_sprays_back_opposite_the_projectile() {
         let mut effects = Effects::new(1);
         // A dart flying right should throw its motes back to the left.
-        effects.burst_in_cone(Vector2::ZERO, Vector2::new(-1.0, 0.0));
+        effects.burst_in_cone(Vec2::new(0.0, 0.0), Vec2::new(-1.0, 0.0));
 
         assert!(
             effects
@@ -227,7 +229,7 @@ mod tests {
     #[test]
     fn motes_eventually_expire() {
         let mut effects = Effects::new(1);
-        effects.burst(Vector2::ZERO);
+        effects.burst(Vec2::new(0.0, 0.0));
 
         for _ in 0..100 {
             effects.update(0.05);

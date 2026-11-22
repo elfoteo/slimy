@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
-use raylib::prelude::*;
-
 use crate::grid::{CELL_SIZE, Direction, Grid, TILE_SCALE, TILE_TEXTURE_SIZE};
 use crate::palette::{Gray, Hue, PALETTE};
+use crate::render::{Color, Renderer, Vec2};
 
 /// A grate panel is half a wall cell deep: two 16x4 texel sections measured
 /// inward from the active face. Art is authored in the same 16x16 texel space
@@ -70,7 +69,7 @@ fn grate_texel_gray(u: i32, v: i32) -> Option<Gray> {
 /// queued as burst positions for the shared effects layer.
 pub struct Grates {
     traps: HashMap<(i32, i32), Grate>,
-    bursts: Vec<Vector2>,
+    bursts: Vec<Vec2>,
 }
 
 struct Grate {
@@ -171,12 +170,12 @@ impl Grates {
     }
 
     /// Takes the lethal-hit bursts queued since the last frame.
-    pub fn take_bursts(&mut self) -> Vec<Vector2> {
+    pub fn take_bursts(&mut self) -> Vec<Vec2> {
         std::mem::take(&mut self.bursts)
     }
 
     /// Draws the active grate panels.
-    pub fn draw(&self, d: &mut impl RaylibDraw, grid: &Grid, hue: Hue) {
+    pub fn draw(&self, d: &mut dyn Renderer, grid: &Grid, hue: Hue) {
         // Carve all the dark housings first. If a wall cell has grates on two
         // faces, their strips overlap at the corner; drawing both backgrounds
         // up front keeps the second face from cutting a notch out of the first
@@ -217,17 +216,15 @@ impl GrateArt {
         }
     }
 
-    fn rect(&self, d: &mut impl RaylibDraw, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    fn rect(&self, d: &mut dyn Renderer, x: f32, y: f32, w: f32, h: f32, color: Color) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        d.draw_rectangle_rec(
-            Rectangle::new(
-                self.left + x.round() * TILE_SCALE,
-                self.top + y.round() * TILE_SCALE,
-                w.round().max(1.0) * TILE_SCALE,
-                h.round().max(1.0) * TILE_SCALE,
-            ),
+        d.rect(
+            self.left + x.round() * TILE_SCALE,
+            self.top + y.round() * TILE_SCALE,
+            w.round().max(1.0) * TILE_SCALE,
+            h.round().max(1.0) * TILE_SCALE,
             color,
         );
     }
@@ -250,7 +247,7 @@ fn panel_for(dir: Direction) -> GratePanel {
     }
 }
 
-fn draw_panel_background(d: &mut impl RaylibDraw, art: &GrateArt, dir: Direction, hue: Hue) {
+fn draw_panel_background(d: &mut dyn Renderer, art: &GrateArt, dir: Direction, hue: Hue) {
     let panel = panel_for(dir);
     let length = TILE_TEXTURE_SIZE as i32;
     panel.rect(
@@ -281,7 +278,7 @@ fn face_coords(dir: Direction, x: i32, y: i32) -> (i32, i32) {
 /// Each texel is assigned to the nearest active face. On a wall corner this
 /// produces a diagonal miter: the two combs meet along a 45-degree seam instead
 /// of drawing a cross or cutting the neighbouring face short.
-fn draw_cell_patterns(d: &mut impl RaylibDraw, art: &GrateArt, faces: GrateFaces, hue: Hue) {
+fn draw_cell_patterns(d: &mut dyn Renderer, art: &GrateArt, faces: GrateFaces, hue: Hue) {
     let size = TILE_TEXTURE_SIZE as i32;
     let depth = GRATE_DEPTH_TEXELS as i32;
 
@@ -353,7 +350,7 @@ fn grate_frame_at(v: i32, u: i32, ends: GrateFrameEnds, depth: i32, size: i32) -
 /// so two grates on one wall cell miter cleanly instead of drawing a cross.
 /// End caps are suppressed when the next wall cell continues the same face.
 fn draw_grate_outlines(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     grates: &Grates,
     art: &GrateArt,
     cell: (i32, i32),
@@ -416,7 +413,7 @@ struct GratePanel {
 impl GratePanel {
     fn rect(
         &self,
-        d: &mut impl RaylibDraw,
+        d: &mut dyn Renderer,
         art: &GrateArt,
         u: i32,
         v: i32,
@@ -443,7 +440,7 @@ mod tests {
     use crate::grid::CellType;
 
     fn cross_grid() -> Grid {
-        let mut grid = Grid::filled(7, 7, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(7, 7, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(3, 2, CellType::Air);
         grid.set(4, 3, CellType::Air);
         grid.set(3, 4, CellType::Air);

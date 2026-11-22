@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 
-use raylib::prelude::*;
-
 use crate::grid::{CELL_SIZE, Grid, TILE_SCALE, TILE_TEXTURE_SIZE};
 use crate::palette::{Hue, PALETTE};
+use crate::render::{Color, Renderer};
 
 /// Number of taper steps in one half of a gem. Each half is `GEM_HALF_STEPS + 1`
 /// texel rows tall, so the whole gem spans ten of the sixteen texture rows.
@@ -17,7 +16,7 @@ const GEM_TOP: i32 = GEM_CENTER - GEM_HALF_STEPS - 1;
 /// First texel column occupied by the gem.
 const GEM_LEFT: i32 = GEM_CENTER - GEM_HALF_WIDTH;
 /// Integer pixel scale for the enlarged HUD coin, so it stays crisp.
-const HUD_COIN_SCALE: f32 = 2.0;
+pub(crate) const HUD_COIN_SCALE: f32 = 2.0;
 /// Width of the HUD coin in screen pixels.
 pub const HUD_COIN_WIDTH: i32 = (GEM_HALF_WIDTH * 2 + 1) * HUD_COIN_SCALE as i32;
 
@@ -61,14 +60,12 @@ impl Sprite {
     }
 
     /// Fills a whole number of texture pixels, upscaled by this sprite's scale.
-    fn rect(&self, d: &mut impl RaylibDraw, x: i32, y: i32, w: i32, color: Color) {
-        d.draw_rectangle_rec(
-            Rectangle::new(
-                self.left + x as f32 * self.scale,
-                self.top + y as f32 * self.scale,
-                w as f32 * self.scale,
-                self.scale,
-            ),
+    fn rect(&self, d: &mut dyn Renderer, x: i32, y: i32, w: i32, color: Color) {
+        d.rect(
+            self.left + x as f32 * self.scale,
+            self.top + y as f32 * self.scale,
+            w as f32 * self.scale,
+            self.scale,
             color,
         );
     }
@@ -96,7 +93,7 @@ fn pulse_half_width(phase: f32) -> i32 {
 /// widest row; otherwise the rows narrow from the shared middle down to a
 /// point. Every row is an odd number of texels centred on `center`.
 fn draw_gem_half(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     sprite: &Sprite,
     center: i32,
     first_y: i32,
@@ -116,13 +113,7 @@ fn draw_gem_half(
 /// Draws a coin as a two-tone gem: a light top triangle above a darker bottom
 /// triangle. The two widest rows touch, so the seam reads as a clean diagonal
 /// split once upscaled into chunky screen pixels.
-fn draw_gem(
-    d: &mut impl RaylibDraw,
-    sprite: &Sprite,
-    half_width: i32,
-    light: Color,
-    shadow: Color,
-) {
+fn draw_gem(d: &mut dyn Renderer, sprite: &Sprite, half_width: i32, light: Color, shadow: Color) {
     draw_gem_half(d, sprite, GEM_CENTER, GEM_TOP, true, half_width, light);
     draw_gem_half(
         d,
@@ -176,7 +167,7 @@ impl Coins {
     /// Draws any coins left in the level. A gentle pulse flips the gem between
     /// nine and seven texels wide; because the size is quantised in texture
     /// pixels it stays crisp instead of shimmering at fractional positions.
-    pub fn draw(&self, d: &mut impl RaylibDraw, grid: &Grid, time: f32, hue: Hue) {
+    pub fn draw(&self, d: &mut dyn Renderer, grid: &Grid, time: f32, hue: Hue) {
         for &cell in &self.cells {
             let phase = time * 3.0 + (cell.0 * 7 + cell.1 * 11) as f32;
             let sprite = Sprite::cell(grid, cell);
@@ -192,9 +183,10 @@ impl Coins {
     }
 
     /// Draws the enlarged coin beside the HUD counter through the same pulsing
-    /// gem path as the collectibles, just at a larger pixel scale.
-    pub fn draw_hud(&self, d: &mut impl RaylibDraw, x: i32, y: i32, time: f32, hue: Hue) {
-        let sprite = Sprite::hud(x, y, HUD_COIN_SCALE);
+    /// gem path as the collectibles. `scale` is the texel size in the target
+    /// canvas, so the caller can move this sprite onto the upscaled game canvas.
+    pub fn draw_hud(&self, d: &mut dyn Renderer, x: i32, y: i32, time: f32, hue: Hue, scale: f32) {
+        let sprite = Sprite::hud(x, y, scale);
 
         draw_gem(
             d,

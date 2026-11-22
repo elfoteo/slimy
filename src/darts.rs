@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
-use raylib::prelude::*;
-
 use crate::grid::{CELL_SIZE, CellType, Direction, Grid, TILE_SCALE, TILE_TEXTURE_SIZE};
 use crate::palette::{Hue, PALETTE};
 use crate::player::CELLS_PER_SECOND;
 use crate::puffer::Puffers;
+#[cfg(test)]
+use crate::render::Rect;
+use crate::render::{Color, Renderer, Vec2};
 
 /// Seconds between shots from one turret.
 pub const FIRE_INTERVAL: f32 = 2.0;
@@ -37,7 +38,7 @@ const IMPACT_PROGRESS: f32 = 0.5 - DART_TIP_TEXELS / TILE_TEXTURE_SIZE;
 pub struct Darts {
     turrets: HashMap<(i32, i32), Turret>,
     darts: Vec<Dart>,
-    bursts: Vec<(Vector2, Vector2)>,
+    bursts: Vec<(Vec2, Vec2)>,
 }
 
 struct Turret {
@@ -87,7 +88,7 @@ impl Darts {
     pub fn update(
         &mut self,
         dt: f32,
-        player_pos: Vector2,
+        player_pos: Vec2,
         grid: &Grid,
         puffers: &Puffers,
         can_trigger: bool,
@@ -142,7 +143,7 @@ impl Darts {
                         // already stopped a couple of texels short of it.
                         let center = grid.cell_center(dart.cell);
                         let vector = dir_vector(dart.dir);
-                        impact = Some(Vector2::new(
+                        impact = Some(Vec2::new(
                             center.x + vector.x * CELL_SIZE * 0.5,
                             center.y + vector.y * CELL_SIZE * 0.5,
                         ));
@@ -163,8 +164,7 @@ impl Darts {
 
             if let Some(point) = impact {
                 let vector = dir_vector(dart.dir);
-                self.bursts
-                    .push((point, Vector2::new(-vector.x, -vector.y)));
+                self.bursts.push((point, Vec2::new(-vector.x, -vector.y)));
             } else {
                 survivors.push(dart);
             }
@@ -177,12 +177,12 @@ impl Darts {
     /// Takes impact bursts as `(position, spray direction)` pairs. Wall, puffer,
     /// and player impacts all use them; the spray points back down the corridor
     /// the dart came from.
-    pub fn take_bursts(&mut self) -> Vec<(Vector2, Vector2)> {
+    pub fn take_bursts(&mut self) -> Vec<(Vec2, Vec2)> {
         std::mem::take(&mut self.bursts)
     }
 
     /// Draws turret sockets, charge glows, and darts in flight.
-    pub fn draw(&self, d: &mut impl RaylibDraw, grid: &Grid, hue: Hue) {
+    pub fn draw(&self, d: &mut dyn Renderer, grid: &Grid, hue: Hue) {
         for (&cell, turret) in &self.turrets {
             draw_turret(d, grid, cell, turret, hue);
         }
@@ -220,16 +220,16 @@ fn dart_passable(grid: &Grid, puffers: &Puffers, cell: (i32, i32)) -> bool {
     is_air(grid, cell) && !puffers.blocks_projectile(cell)
 }
 
-fn dir_vector(dir: Direction) -> Vector2 {
+fn dir_vector(dir: Direction) -> Vec2 {
     let (dx, dy) = dir.delta();
-    Vector2::new(dx as f32, dy as f32)
+    Vec2::new(dx as f32, dy as f32)
 }
 
 /// Centre of a dart, in world pixels.
-fn dart_position(grid: &Grid, dart: &Dart) -> Vector2 {
+fn dart_position(grid: &Grid, dart: &Dart) -> Vec2 {
     let center = grid.cell_center(dart.cell);
     let vector = dir_vector(dart.dir);
-    Vector2::new(
+    Vec2::new(
         center.x + vector.x * dart.progress * CELL_SIZE,
         center.y + vector.y * dart.progress * CELL_SIZE,
     )
@@ -237,7 +237,7 @@ fn dart_position(grid: &Grid, dart: &Dart) -> Vector2 {
 
 /// Shortest distance from `point` to the segment `a`..`b`. Using the whole
 /// travelled segment stops a fast dart tunnelling past the player in one frame.
-fn segment_distance(a: Vector2, b: Vector2, point: Vector2) -> f32 {
+fn segment_distance(a: Vec2, b: Vec2, point: Vec2) -> f32 {
     let abx = b.x - a.x;
     let aby = b.y - a.y;
     let length_squared = abx * abx + aby * aby;
@@ -268,23 +268,21 @@ impl PixelArt {
         }
     }
 
-    fn rect(&self, d: &mut impl RaylibDraw, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    fn rect(&self, d: &mut dyn Renderer, x: f32, y: f32, w: f32, h: f32, color: Color) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        d.draw_rectangle_rec(
-            Rectangle::new(
-                self.left + x.round() * TILE_SCALE,
-                self.top + y.round() * TILE_SCALE,
-                w.round().max(1.0) * TILE_SCALE,
-                h.round().max(1.0) * TILE_SCALE,
-            ),
+        d.rect(
+            self.left + x.round() * TILE_SCALE,
+            self.top + y.round() * TILE_SCALE,
+            w.round().max(1.0) * TILE_SCALE,
+            h.round().max(1.0) * TILE_SCALE,
             color,
         );
     }
 }
 
-fn draw_turret(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), turret: &Turret, hue: Hue) {
+fn draw_turret(d: &mut dyn Renderer, grid: &Grid, cell: (i32, i32), turret: &Turret, hue: Hue) {
     let art = PixelArt::cell(grid, cell);
     let outline = hue.tint(PALETTE.dart_outline);
     let body = hue.tint(PALETTE.dart_body);
@@ -331,7 +329,7 @@ fn draw_turret(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), turret: &
     }
 }
 
-fn draw_dart(d: &mut impl RaylibDraw, grid: &Grid, dart: &Dart, hue: Hue) {
+fn draw_dart(d: &mut dyn Renderer, grid: &Grid, dart: &Dart, hue: Hue) {
     let art = PixelArt::cell(grid, dart.cell);
     let vector = dir_vector(dart.dir);
     let cx = 8.0 + vector.x * dart.progress * TILE_TEXTURE_SIZE;
@@ -359,7 +357,7 @@ mod tests {
     fn grid() -> Grid {
         // A 20x1 open corridor. Cell (0, 0) has a deterministic phase of zero,
         // which keeps the timing tests simple.
-        Grid::filled(20, 1, CellType::Air, Vector2::zero())
+        Grid::filled(20, 1, CellType::Air, Vec2::new(0.0, 0.0))
     }
 
     #[test]
@@ -383,7 +381,7 @@ mod tests {
         // at x=5 shortly afterwards.
         darts.update(
             2.5,
-            Vector2::new(-1000.0, -1000.0),
+            Vec2::new(-1000.0, -1000.0),
             &grid,
             &Puffers::new(&grid, 0),
             true,
@@ -402,11 +400,11 @@ mod tests {
 
     #[test]
     fn dart_is_destroyed_by_an_expanded_puffer_area() {
-        let mut grid = Grid::filled(20, 3, CellType::Air, Vector2::zero());
+        let mut grid = Grid::filled(20, 3, CellType::Air, Vec2::new(0.0, 0.0));
         grid.set(5, 1, CellType::Puffer);
         let mut puffers = Puffers::new(&grid, 0);
-        let view = Rectangle::new(-100.0, -100.0, 1000.0, 1000.0);
-        let away = Vector2::new(-1000.0, -1000.0);
+        let view = Rect::new(-100.0, -100.0, 1000.0, 1000.0);
+        let away = Vec2::new(-1000.0, -1000.0);
 
         for _ in 0..300 {
             puffers.update(1.0 / 60.0, (100, 100), &grid, true, view);
@@ -448,7 +446,7 @@ mod tests {
     fn turret_charges_before_firing() {
         let grid = grid();
         let mut darts = Darts::new(HashMap::from([((0, 0), Direction::Right)]));
-        let away = Vector2::new(-1000.0, -1000.0);
+        let away = Vec2::new(-1000.0, -1000.0);
 
         // The charge window opens at 1.5s; the shot itself is at 2.0s.
         darts.update(1.5, away, &grid, &Puffers::new(&grid, 0), true);
@@ -473,7 +471,7 @@ mod tests {
         // offset only by its position still reaches its first shot on schedule.
         let grid = grid();
         let mut darts = Darts::new(HashMap::from([((1, 0), Direction::Right)]));
-        let away = Vector2::new(-1000.0, -1000.0);
+        let away = Vec2::new(-1000.0, -1000.0);
 
         for _ in 0..40 {
             darts.update(0.1, away, &grid, &Puffers::new(&grid, 0), true);

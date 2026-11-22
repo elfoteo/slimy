@@ -1,7 +1,6 @@
-use raylib::prelude::*;
-
 use crate::grid::{Direction, Grid, TILE_SCALE};
 use crate::palette::{Hue, PALETTE};
+use crate::render::{Color, Renderer, Vec2};
 
 /// How fast the player glides, measured in cells per second.
 pub(crate) const CELLS_PER_SECOND: f32 = 30.0;
@@ -53,24 +52,24 @@ impl Spring {
     }
 }
 
-fn dir_vec(dir: Direction) -> Vector2 {
+fn dir_vec(dir: Direction) -> Vec2 {
     match dir {
-        Direction::Up => Vector2::new(0.0, -1.0),
-        Direction::Down => Vector2::new(0.0, 1.0),
-        Direction::Left => Vector2::new(-1.0, 0.0),
-        Direction::Right => Vector2::new(1.0, 0.0),
+        Direction::Up => Vec2::new(0.0, -1.0),
+        Direction::Down => Vec2::new(0.0, 1.0),
+        Direction::Left => Vec2::new(-1.0, 0.0),
+        Direction::Right => Vec2::new(1.0, 0.0),
     }
 }
 
 /// Inward normal for a jelly resting against a solid tile in `dir`.
-fn surface_normal(dir: Direction) -> Vector2 {
+fn surface_normal(dir: Direction) -> Vec2 {
     let d = dir_vec(dir);
-    Vector2::new(-d.x, -d.y)
+    Vec2::new(-d.x, -d.y)
 }
 
 /// Rest the spawned jelly against a real neighbouring solid. Down is preferred
 /// so ordinary floor spawns keep their familiar pose; otherwise any wall will do.
-fn spawn_normal(cell: (i32, i32), grid: &Grid) -> Vector2 {
+fn spawn_normal(cell: (i32, i32), grid: &Grid) -> Vec2 {
     for dir in [
         Direction::Down,
         Direction::Left,
@@ -85,11 +84,11 @@ fn spawn_normal(cell: (i32, i32), grid: &Grid) -> Vector2 {
     surface_normal(Direction::Down)
 }
 
-fn same_dir(a: Vector2, b: Vector2) -> bool {
+fn same_dir(a: Vec2, b: Vec2) -> bool {
     (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5
 }
 
-fn dot(a: Vector2, b: Vector2) -> f32 {
+fn dot(a: Vec2, b: Vec2) -> f32 {
     a.x * b.x + a.y * b.y
 }
 
@@ -116,9 +115,9 @@ pub struct Player {
     cell: (i32, i32),
     from_cell: (i32, i32),
     target: (i32, i32),
-    from_pos: Vector2,
-    to_pos: Vector2,
-    pos: Vector2,
+    from_pos: Vec2,
+    to_pos: Vec2,
+    pos: Vec2,
     /// Length of the current slide, in cells.
     distance: f32,
     /// How far along the current slide we are, in cells.
@@ -129,11 +128,11 @@ pub struct Player {
     timer: f32,
     dir: Option<Direction>,
     /// Inward surface normal: from the wall into the jelly.
-    n: Vector2,
+    n: Vec2,
     /// Eases the base between the surface and mid-air.
     off: f32,
     /// Direction the eyes look toward.
-    look: Vector2,
+    look: Vec2,
     blink: f32,
     blink_t: f32,
     idle_t: f32,
@@ -162,7 +161,7 @@ impl Player {
             dir: None,
             n: spawn_normal(cell, grid),
             off: IDLE_OFFSET,
-            look: Vector2::new(1.0, 0.0),
+            look: Vec2::new(1.0, 0.0),
             blink: 2.0,
             blink_t: 0.0,
             idle_t: 2.0,
@@ -234,7 +233,7 @@ impl Player {
     fn land(&mut self) {
         let dir = self.dir.expect("a dash always has a direction");
         let d = dir_vec(dir);
-        self.n = Vector2::new(-d.x, -d.y);
+        self.n = Vec2::new(-d.x, -d.y);
 
         self.cell = self.target;
         self.pos = self.to_pos;
@@ -283,7 +282,7 @@ impl Player {
             }
 
             let t = self.traveled / self.distance;
-            self.pos = Vector2::new(
+            self.pos = Vec2::new(
                 self.from_pos.x + (self.to_pos.x - self.from_pos.x) * t,
                 self.from_pos.y + (self.to_pos.y - self.from_pos.y) * t,
             );
@@ -339,12 +338,12 @@ impl Player {
     }
 
     /// Current pixel position of the player.
-    pub fn pos(&self) -> Vector2 {
+    pub fn pos(&self) -> Vec2 {
         self.pos
     }
 
     /// Unit direction of the current dash, or the most recent one at rest.
-    pub fn direction(&self) -> Vector2 {
+    pub fn direction(&self) -> Vec2 {
         if self.state == JellyState::Dash {
             return dir_vec(self.dir.expect("a dash always has a direction"));
         }
@@ -353,9 +352,9 @@ impl Player {
         let dy = self.to_pos.y - self.from_pos.y;
         let len = (dx * dx + dy * dy).sqrt();
         if len == 0.0 {
-            Vector2::new(0.0, 0.0)
+            Vec2::new(0.0, 0.0)
         } else {
-            Vector2::new(dx / len, dy / len)
+            Vec2::new(dx / len, dy / len)
         }
     }
 
@@ -375,18 +374,18 @@ impl Player {
     }
 
     /// Draws the live jelly.
-    pub fn draw(&self, d: &mut impl RaylibDraw, time: f32, hue: Hue) {
+    pub fn draw(&self, d: &mut dyn Renderer, time: f32, hue: Hue) {
         self.draw_impl(d, time, hue, None);
     }
 
     /// Draws the jelly squashing flat and fading out after a fatal hit.
-    pub fn draw_death(&self, d: &mut impl RaylibDraw, time: f32, hue: Hue, progress: f32) {
+    pub fn draw_death(&self, d: &mut dyn Renderer, time: f32, hue: Hue, progress: f32) {
         self.draw_impl(d, time, hue, Some(progress.clamp(0.0, 1.0)));
     }
 
     /// Draws the demo jelly: an implicit scalloped shape shaded with six
     /// hue-tinted grays, warped by the spring-driven squash, stretch and shear.
-    fn draw_impl(&self, d: &mut impl RaylibDraw, time: f32, hue: Hue, death: Option<f32>) {
+    fn draw_impl(&self, d: &mut dyn Renderer, time: f32, hue: Hue, death: Option<f32>) {
         let idle_breath = if death.is_none() && self.state == JellyState::Idle {
             (time * 2.2).sin() * 0.035
         } else {
@@ -492,13 +491,11 @@ impl Player {
                     || !filled(i, j + 1);
                 let shade = if edge { 0 } else { shades[idx] };
 
-                d.draw_rectangle_rec(
-                    Rectangle::new(
-                        (ax - JELLY_R + i) as f32 * TILE_SCALE,
-                        (ay - JELLY_R + j) as f32 * TILE_SCALE,
-                        TILE_SCALE,
-                        TILE_SCALE,
-                    ),
+                d.rect(
+                    (ax - JELLY_R + i) as f32 * TILE_SCALE,
+                    (ay - JELLY_R + j) as f32 * TILE_SCALE,
+                    TILE_SCALE,
+                    TILE_SCALE,
                     colors[shade as usize],
                 );
             }
@@ -512,7 +509,7 @@ mod tests {
     use crate::grid::CellType;
 
     fn corridor() -> Grid {
-        let mut grid = Grid::filled(7, 3, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(7, 3, CellType::Wall, Vec2::new(0.0, 0.0));
         for x in 1..=5 {
             grid.set(x, 1, CellType::Air);
         }
@@ -542,7 +539,7 @@ mod tests {
         player.update(0.1);
         player.update(1.0);
 
-        let left = Vector2::new(-1.0, 0.0);
+        let left = Vec2::new(-1.0, 0.0);
         assert!(same_dir(player.n, left));
     }
 
@@ -607,7 +604,7 @@ mod tests {
 
     #[test]
     fn blocked_press_turns_the_jelly_onto_the_wall() {
-        let mut grid = Grid::filled(3, 3, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(1, 1, CellType::Air);
         let mut player = Player::new((1, 1), &grid);
 
@@ -615,14 +612,14 @@ mod tests {
 
         assert!(!player.is_moving());
         assert_eq!(player.take_impact(), None);
-        assert!(same_dir(player.n, Vector2::new(-1.0, 0.0)));
+        assert!(same_dir(player.n, Vec2::new(-1.0, 0.0)));
         assert!(player.s_py.x < 0.0);
         assert!(player.s_px.x > 0.0);
     }
 
     #[test]
     fn spawn_rests_against_a_real_wall_when_there_is_no_floor() {
-        let mut grid = Grid::filled(7, 7, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(7, 7, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(3, 2, CellType::Air);
         grid.set(3, 3, CellType::Air);
         grid.set(3, 4, CellType::Air);
@@ -630,18 +627,18 @@ mod tests {
         let player = Player::new((3, 3), &grid);
 
         // Below is open, so the jelly uses the wall on its left instead.
-        assert!(same_dir(player.n, Vector2::new(1.0, 0.0)));
+        assert!(same_dir(player.n, Vec2::new(1.0, 0.0)));
     }
 
     #[test]
     fn pressing_down_is_allowed_when_spawn_is_not_based_down() {
-        let mut grid = Grid::filled(7, 7, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(7, 7, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(3, 1, CellType::Air);
         grid.set(3, 2, CellType::Air);
         grid.set(3, 3, CellType::Air);
         let mut player = Player::new((3, 1), &grid);
 
-        assert!(!same_dir(player.n, Vector2::new(0.0, -1.0)));
+        assert!(!same_dir(player.n, Vec2::new(0.0, -1.0)));
         player.press(Direction::Down, &grid);
         assert_eq!(player.dir, Some(Direction::Down));
     }
@@ -653,7 +650,7 @@ mod tests {
         let level = Level::generate(0x6B02_0FF4, 1);
         let mut player = Player::new(level.spawn, &level.grid);
 
-        assert!(same_dir(player.n, Vector2::new(1.0, 0.0)));
+        assert!(same_dir(player.n, Vec2::new(1.0, 0.0)));
         assert_ne!(
             level.grid.slide_target(level.spawn, Direction::Down),
             level.spawn

@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 
-use raylib::prelude::*;
-
 use crate::effects::Sparks;
 use crate::grid::{CELL_SIZE, CellType, Grid, TILE_SCALE, TILE_TEXTURE_SIZE};
 use crate::palette::{FishGrays, Gray, Hue, PALETTE};
+use crate::render::{Color, Rect, Renderer, Vec2};
 
 /// How long the fish rests between pulses.
 const IDLE_TIME: f32 = 2.0;
@@ -29,7 +28,7 @@ const WARNING_EMIT_INTERVAL: f32 = 0.04;
 pub struct Puffers {
     traps: HashMap<(i32, i32), Trap>,
     particles: Vec<Particle>,
-    bursts: Vec<Vector2>,
+    bursts: Vec<Vec2>,
     rng: Sparks,
 }
 
@@ -69,8 +68,8 @@ enum TrapState {
 }
 
 struct Particle {
-    pos: Vector2,
-    vel: Vector2,
+    pos: Vec2,
+    vel: Vec2,
     life: f32,
     max_life: f32,
     gray: Gray,
@@ -145,7 +144,7 @@ impl Puffers {
         player_cell: (i32, i32),
         grid: &Grid,
         can_trigger: bool,
-        view: Rectangle,
+        view: Rect,
     ) -> bool {
         self.update_particles(dt);
 
@@ -319,7 +318,7 @@ impl Puffers {
     }
 
     /// Takes the lethal-hit bursts queued since the last frame.
-    pub fn take_bursts(&mut self) -> Vec<Vector2> {
+    pub fn take_bursts(&mut self) -> Vec<Vec2> {
         std::mem::take(&mut self.bursts)
     }
 
@@ -349,7 +348,7 @@ impl Puffers {
     }
 
     /// Draws resting fish, inflation warnings, inflated bodies, and effects.
-    pub fn draw(&self, d: &mut impl RaylibDraw, grid: &Grid, hue: Hue) {
+    pub fn draw(&self, d: &mut dyn Renderer, grid: &Grid, hue: Hue) {
         for (&cell, trap) in &self.traps {
             match &trap.state {
                 TrapState::Idle { .. } => {
@@ -416,8 +415,11 @@ impl Puffers {
                 .round()
                 .max(1.0);
 
-            d.draw_rectangle_rec(
-                Rectangle::new(particle.pos.x.round(), particle.pos.y.round(), size, size),
+            d.rect(
+                particle.pos.x.round(),
+                particle.pos.y.round(),
+                size,
+                size,
                 color,
             );
         }
@@ -428,7 +430,7 @@ fn in_area(center: (i32, i32), player: (i32, i32)) -> bool {
     (center.0 - player.0).abs() <= 1 && (center.1 - player.1).abs() <= 1
 }
 
-fn point_in_rect(point: Vector2, rect: Rectangle) -> bool {
+fn point_in_rect(point: Vec2, rect: Rect) -> bool {
     point.x >= rect.x
         && point.x <= rect.x + rect.width
         && point.y >= rect.y
@@ -512,17 +514,15 @@ impl PixelArt {
         }
     }
 
-    fn rect(&self, d: &mut impl RaylibDraw, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    fn rect(&self, d: &mut dyn Renderer, x: f32, y: f32, w: f32, h: f32, color: Color) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        d.draw_rectangle_rec(
-            Rectangle::new(
-                self.left + x.round() * TILE_SCALE,
-                self.top + y.round() * TILE_SCALE,
-                w.round().max(1.0) * TILE_SCALE,
-                h.round().max(1.0) * TILE_SCALE,
-            ),
+        d.rect(
+            self.left + x.round() * TILE_SCALE,
+            self.top + y.round() * TILE_SCALE,
+            w.round().max(1.0) * TILE_SCALE,
+            h.round().max(1.0) * TILE_SCALE,
             color,
         );
     }
@@ -531,7 +531,7 @@ impl PixelArt {
 /// Telegraphs the coming 3x3 danger area with corner brackets that grow toward
 /// the centre as the warning charge builds. Mid-side ticks appear near the end
 /// so the last moment before inflation reads as a countdown.
-fn draw_warning(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), charge: f32, hue: Hue) {
+fn draw_warning(d: &mut dyn Renderer, grid: &Grid, cell: (i32, i32), charge: f32, hue: Hue) {
     let art = PixelArt::area_3x3(grid, cell);
     let charge = charge.clamp(0.0, 1.0);
     let color = hue.tint_alpha(
@@ -561,7 +561,7 @@ fn draw_warning(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), charge: 
 }
 
 fn draw_fish(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     grid: &Grid,
     cell: (i32, i32),
     scale: f32,
@@ -588,7 +588,7 @@ fn draw_fish(
     draw_puffer_sprite(d, &art, cx, cy, body, body, spikes, 1.0, &colors);
 }
 
-fn draw_inflated(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), scale: f32, hue: Hue) {
+fn draw_inflated(d: &mut dyn Renderer, grid: &Grid, cell: (i32, i32), scale: f32, hue: Hue) {
     let art = PixelArt::area_3x3(grid, cell);
     let center = TILE_TEXTURE_SIZE * 1.5;
 
@@ -617,7 +617,7 @@ fn draw_inflated(d: &mut impl RaylibDraw, grid: &Grid, cell: (i32, i32), scale: 
 }
 
 fn draw_puffer_sprite(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     art: &PixelArt,
     cx: f32,
     cy: f32,
@@ -693,7 +693,7 @@ fn draw_puffer_sprite(
 }
 
 fn draw_spikes(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     art: &PixelArt,
     cx: f32,
     cy: f32,
@@ -828,7 +828,7 @@ fn spike_offsets(half: f32, count: usize, spread: f32) -> Vec<f32> {
 }
 
 fn draw_rounded_square(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     art: &PixelArt,
     x: f32,
     y: f32,
@@ -864,11 +864,11 @@ fn spawn_warning_particles(
 
     for _ in 0..3 {
         let angle = rng.range(0.0, std::f32::consts::TAU);
-        let dir = Vector2::new(angle.cos(), angle.sin());
+        let dir = Vec2::new(angle.cos(), angle.sin());
         // Bubbles rise from the rim of the future 3x3 area, not just the fish
         // body, so the danger footprint is visible before inflation starts.
         let pos = center + dir * rng.range(CELL_SIZE * 0.5, CELL_SIZE * 1.2);
-        let vel = dir * rng.range(8.0, 28.0) + Vector2::new(0.0, -rng.range(6.0, 16.0));
+        let vel = dir * rng.range(8.0, 28.0) + Vec2::new(0.0, -rng.range(6.0, 16.0));
         let life = rng.range(0.25, 0.5);
 
         particles.push(Particle {
@@ -889,13 +889,13 @@ mod tests {
     const STEP: f32 = 0.05;
 
     fn grid_with_puffer() -> Grid {
-        let mut grid = Grid::filled(7, 7, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(7, 7, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(3, 3, CellType::Puffer);
         grid
     }
 
-    fn all_visible() -> Rectangle {
-        Rectangle::new(-10_000.0, -10_000.0, 20_000.0, 20_000.0)
+    fn all_visible() -> Rect {
+        Rect::new(-10_000.0, -10_000.0, 20_000.0, 20_000.0)
     }
 
     fn advance(
@@ -914,7 +914,7 @@ mod tests {
         seconds: f32,
         player: (i32, i32),
         can_trigger: bool,
-        view: Rectangle,
+        view: Rect,
     ) -> bool {
         let steps = (seconds / STEP).round() as usize;
         let mut hit = false;
@@ -1092,7 +1092,7 @@ mod tests {
         let mut puffers = Puffers::new(&grid, 1);
 
         // The puffer is at (3, 3), far outside this tiny view.
-        let offscreen = Rectangle::new(0.0, 0.0, 20.0, 20.0);
+        let offscreen = Rect::new(0.0, 0.0, 20.0, 20.0);
 
         // Even after several full pulse cycles, it must stay idle.
         let hit = advance_with_view(&mut puffers, &grid, 10.0, (6, 6), true, offscreen);
@@ -1111,7 +1111,7 @@ mod tests {
 
         // Leaving the screen resets the timer so it cannot surprise the player
         // when it comes back into view.
-        let offscreen = Rectangle::new(0.0, 0.0, 20.0, 20.0);
+        let offscreen = Rect::new(0.0, 0.0, 20.0, 20.0);
         let hit = advance_with_view(&mut puffers, &grid, 2.0, (6, 6), true, offscreen);
         assert!(!hit);
         assert!(is_idle(&puffers), "an off-screen puffer did not reset");
@@ -1145,7 +1145,7 @@ mod tests {
 
         // Leaving the view plays the deflation animation instead of snapping
         // the fish shut. It is no longer dangerous while it closes.
-        let offscreen = Rectangle::new(0.0, 0.0, 20.0, 20.0);
+        let offscreen = Rect::new(0.0, 0.0, 20.0, 20.0);
         assert!(!puffers.update(0.01, (2, 3), &grid, true, offscreen));
         assert!(is_closing(&puffers), "an off-screen puffer snapped closed");
         assert!(!puffers.update(0.01, (3, 3), &grid, true, offscreen));

@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 
-use raylib::prelude::*;
-
 use crate::effects::Sparks;
 use crate::grid::{
     CELL_SIZE, CellType, Direction, Grid, SpikeFaces, TILE_SCALE, TILE_TEXTURE_SIZE,
     draw_spike_triangles, spike_base_offsets,
 };
 use crate::palette::{Gray, Hue, PALETTE};
+use crate::render::{Renderer, Vec2};
 
 /// How long the warning lasts before the spikes fire.
 const WARNING_TIME: f32 = 0.5;
@@ -30,7 +29,7 @@ const DIRECTIONS: [(i32, i32); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
 pub struct Spikes {
     traps: HashMap<(i32, i32), Trap>,
     particles: Vec<Particle>,
-    bursts: Vec<Vector2>,
+    bursts: Vec<Vec2>,
     rng: Sparks,
 }
 
@@ -68,8 +67,8 @@ impl Trap {
 }
 
 struct Particle {
-    pos: Vector2,
-    vel: Vector2,
+    pos: Vec2,
+    vel: Vec2,
     life: f32,
     max_life: f32,
     gray: Gray,
@@ -214,7 +213,7 @@ impl Spikes {
     }
 
     /// Takes the lethal-hit bursts queued since the last frame.
-    pub fn take_bursts(&mut self) -> Vec<Vector2> {
+    pub fn take_bursts(&mut self) -> Vec<Vec2> {
         std::mem::take(&mut self.bursts)
     }
 
@@ -230,7 +229,7 @@ impl Spikes {
     }
 
     /// Draws warning sparks and extended spikes.
-    pub fn draw(&self, d: &mut impl RaylibDraw, grid: &Grid, time: f32, hue: Hue) {
+    pub fn draw(&self, d: &mut dyn Renderer, grid: &Grid, time: f32, hue: Hue) {
         for (&cell, trap) in &self.traps {
             let faces = trap.visible_faces();
             for (face, &dir) in trap.faces.iter().zip(DIRECTIONS.iter()) {
@@ -261,8 +260,11 @@ impl Spikes {
                 .round()
                 .max(1.0);
 
-            d.draw_rectangle_rec(
-                Rectangle::new(particle.pos.x.round(), particle.pos.y.round(), size, size),
+            d.rect(
+                particle.pos.x.round(),
+                particle.pos.y.round(),
+                size,
+                size,
                 color,
             );
         }
@@ -271,7 +273,7 @@ impl Spikes {
 
 #[allow(clippy::too_many_arguments)]
 fn draw_warning(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     grid: &Grid,
     cell: (i32, i32),
     dir: (i32, i32),
@@ -305,7 +307,7 @@ fn draw_warning(
 }
 
 fn draw_spikes(
-    d: &mut impl RaylibDraw,
+    d: &mut dyn Renderer,
     grid: &Grid,
     cell: (i32, i32),
     dir: (i32, i32),
@@ -365,8 +367,8 @@ fn spawn_warning_particles(
     particles: &mut Vec<Particle>,
 ) {
     let center = grid.cell_center(cell);
-    let dir_vec = Vector2::new(dir.0 as f32, dir.1 as f32);
-    let perp = Vector2::new(-dir_vec.y, dir_vec.x);
+    let dir_vec = Vec2::new(dir.0 as f32, dir.1 as f32);
+    let perp = Vec2::new(-dir_vec.y, dir_vec.x);
     let edge = center + dir_vec * (CELL_SIZE * 0.5);
 
     for _ in 0..2 {
@@ -391,7 +393,7 @@ mod tests {
     use super::*;
 
     fn grid_with_spike() -> Grid {
-        let mut grid = Grid::filled(5, 5, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(5, 5, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(2, 2, CellType::Spike);
         grid
     }
@@ -453,7 +455,7 @@ mod tests {
     }
 
     fn grid_with_two_sided_spike() -> Grid {
-        let mut grid = Grid::filled(5, 5, CellType::Wall, Vector2::new(0.0, 0.0));
+        let mut grid = Grid::filled(5, 5, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(2, 2, CellType::Spike);
         grid.set(1, 2, CellType::Air);
         grid.set(3, 2, CellType::Air);

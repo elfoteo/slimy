@@ -1,4 +1,4 @@
-use raylib::prelude::Color;
+use crate::render::Color;
 
 /// One brightness step in the central palette: 0 is black, 255 is white.
 ///

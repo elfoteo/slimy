@@ -15,10 +15,11 @@ const GEM_CENTER: i32 = (TILE_TEXTURE_SIZE * 0.5) as i32;
 const GEM_TOP: i32 = GEM_CENTER - GEM_HALF_STEPS - 1;
 /// First texel column occupied by the gem.
 const GEM_LEFT: i32 = GEM_CENTER - GEM_HALF_WIDTH;
-/// Integer pixel scale for the enlarged HUD coin, so it stays crisp.
-pub(crate) const HUD_COIN_SCALE: f32 = 2.0;
-/// Width of the HUD coin in screen pixels.
-pub const HUD_COIN_WIDTH: i32 = (GEM_HALF_WIDTH * 2 + 1) * HUD_COIN_SCALE as i32;
+/// Visible width of the HUD coin, in sprite texels.
+pub const HUD_COIN_TEXELS: i32 = GEM_HALF_WIDTH * 2 + 1;
+/// The HUD coin keeps a fixed size in real window pixels, independent of the
+/// game's current upscale factor.
+pub const HUD_COIN_SCALE: f32 = 2.0;
 
 /// A sparse set of coins living on grid cells. Coins sit on top of air tiles
 /// rather than being part of the terrain, so collecting one only removes it

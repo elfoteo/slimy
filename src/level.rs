@@ -2078,7 +2078,7 @@ mod tests {
         // generate twice, but that is harmless and rare.
         let level: &'static Level = Box::leak(Box::new(Level::generate(seed, number)));
         let mut cache = cache.lock().unwrap();
-        *cache.entry((seed, number)).or_insert(level)
+        cache.entry((seed, number)).or_insert(level)
     }
 
     fn walkable_signature(level: &Level) -> Vec<(i32, i32)> {
@@ -2280,7 +2280,7 @@ mod tests {
                 );
                 assert!(!level.coins.is_empty());
 
-                let collectible = collectible_cells(&level);
+                let collectible = collectible_cells(level);
                 let walkable: HashSet<_> = level.grid.walkable_cells().into_iter().collect();
                 assert!(
                     collectible.is_subset(&walkable),

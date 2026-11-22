@@ -192,12 +192,15 @@ impl Player {
         self.look = d;
         let target = grid.slide_target(self.cell, dir);
 
-        // A blocked direction still has a solid tile next to us, so turn the
-        // jelly to stick to it instead of only playing a bump animation.
+        // A blocked direction still has a solid tile next to us. Turning onto
+        // it is a real push, not a free cosmetic flip: report the same impact
+        // a landed slide would, so an adjacent grate face can kill us.
         if target == self.cell {
             self.n = surface_normal(dir);
             self.s_py.x = -0.25;
             self.s_px.x = 0.15;
+            let (dx, dy) = dir.delta();
+            self.impact = Some(((self.cell.0 + dx, self.cell.1 + dy), dir));
             return;
         }
 
@@ -603,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_press_turns_the_jelly_onto_the_wall() {
+    fn blocked_press_turns_the_jelly_onto_the_wall_and_pushes_into_it() {
         let mut grid = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
         grid.set(1, 1, CellType::Air);
         let mut player = Player::new((1, 1), &grid);
@@ -611,10 +614,42 @@ mod tests {
         player.press(Direction::Right, &grid);
 
         assert!(!player.is_moving());
+        assert_eq!(player.take_impact(), Some(((2, 1), Direction::Right)));
         assert_eq!(player.take_impact(), None);
         assert!(same_dir(player.n, Vec2::new(-1.0, 0.0)));
         assert!(player.s_py.x < 0.0);
         assert!(player.s_px.x > 0.0);
+    }
+
+    #[test]
+    fn blocked_press_reports_an_impact_that_only_kills_on_an_active_grate_face() {
+        use std::collections::HashMap;
+
+        use crate::grates::{GrateFaces, Grates};
+
+        let mut grid = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
+        grid.set(1, 1, CellType::Air);
+
+        let faces = GrateFaces::empty();
+        let mut grates = Grates::new(HashMap::from([((2, 1), faces)]), 1);
+        let mut player = Player::new((1, 1), &grid);
+        player.press(Direction::Right, &grid);
+        assert!(
+            !player
+                .take_impact()
+                .is_some_and(|(wall, dir)| grates.impact(wall, dir, &grid))
+        );
+
+        let mut faces = GrateFaces::empty();
+        faces.insert(Direction::Left);
+        let mut grates = Grates::new(HashMap::from([((2, 1), faces)]), 1);
+        let mut player = Player::new((1, 1), &grid);
+        player.press(Direction::Right, &grid);
+        assert!(
+            player
+                .take_impact()
+                .is_some_and(|(wall, dir)| grates.impact(wall, dir, &grid))
+        );
     }
 
     #[test]

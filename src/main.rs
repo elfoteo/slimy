@@ -14,8 +14,8 @@ mod spikes;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camera::FollowCamera;
-use coins::{HUD_COIN_SCALE, HUD_COIN_WIDTH};
-use grid::{Direction, WALL_COLOR};
+use coins::{HUD_COIN_SCALE, HUD_COIN_TEXELS};
+use grid::{Direction, TILE_SCALE, WALL_COLOR};
 use level::Level;
 use palette::{Hue, PALETTE};
 use player::Player;
@@ -27,8 +27,12 @@ use render::{RaylibRenderer, Renderer, Vec2};
 pub const MIN_WINDOW_WIDTH: i32 = 368;
 pub const MIN_WINDOW_HEIGHT: i32 = 448;
 
-/// The game is authored on a canvas this many times smaller than the window.
-const GAME_UPSCALE: i32 = 2;
+/// Smallest upscale factor. Larger windows step up from here so the low-res
+/// canvas and the apparent sprite size grow together.
+const MIN_UPSCALE: i32 = 2;
+/// Hysteresis around each upscale threshold, to avoid flicker while resizing.
+const SCALE_UP_MARGIN: f32 = 1.03;
+const SCALE_DOWN_MARGIN: f32 = 0.97;
 
 /// How long the game pauses after a fatal hazard before restarting the level.
 const DEATH_PAUSE: f32 = 1.0;
@@ -51,12 +55,12 @@ fn main() {
     rl.set_window_min_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
     rl.set_target_fps(60);
 
-    let mut game_canvas_size =
-        scaled_canvas_size(Vec2::new(MIN_WINDOW_WIDTH as f32, MIN_WINDOW_HEIGHT as f32));
+    let mut upscale = MIN_UPSCALE;
+    let mut game_canvas_size = scaled_canvas_size(
+        Vec2::new(MIN_WINDOW_WIDTH as f32, MIN_WINDOW_HEIGHT as f32),
+        upscale,
+    );
     let mut game_canvas = load_game_canvas(&mut rl, &thread, game_canvas_size);
-    // The HUD plate gets its own low-res canvas so the sub-texel blit offset
-    // used for smooth camera motion cannot make it vibrate.
-    let mut hud_canvas = load_game_canvas(&mut rl, &thread, game_canvas_size);
 
     let mut run_seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -71,12 +75,16 @@ fn main() {
     while !rl.window_should_close() {
         let dt = rl.get_frame_time().min(0.05);
         let screen = Vec2::new(rl.get_screen_width() as f32, rl.get_screen_height() as f32);
-        let next_canvas_size = scaled_canvas_size(screen);
-        if next_canvas_size != game_canvas_size {
+        let next_upscale = choose_upscale(screen, upscale);
+        let next_canvas_size = scaled_canvas_size(screen, next_upscale);
+        if next_upscale != upscale || next_canvas_size != game_canvas_size {
             game_canvas = load_game_canvas(&mut rl, &thread, next_canvas_size);
-            hud_canvas = load_game_canvas(&mut rl, &thread, next_canvas_size);
             game_canvas_size = next_canvas_size;
+            upscale = next_upscale;
         }
+        // One sprite texel is always one canvas pixel, so this is the world
+        // area the low-res canvas actually shows at the current upscale.
+        let visible_world = game_canvas_size * TILE_SCALE;
         level.effects.update(dt);
 
         if rl.is_key_pressed(KeyboardKey::KEY_R) {
@@ -91,7 +99,7 @@ fn main() {
         if death_timer > 0.0 {
             death_timer -= dt;
             camera.update(&player, dt);
-            let view = camera.view_rect(screen);
+            let view = camera.view_rect(visible_world);
 
             // Hazards keep running during the death pause, but the dead player
             // is treated as being far away so nothing can hit them twice. Darts
@@ -124,7 +132,7 @@ fn main() {
             // Update the camera before hazards so puffer visibility matches
             // the view the player is about to see.
             camera.update(&player, dt);
-            let view = camera.view_rect(screen);
+            let view = camera.view_rect(visible_world);
 
             let spike_hit = level.spikes.update(dt, player.cell(), &level.grid, true);
             let puffer_hit = level
@@ -161,7 +169,8 @@ fn main() {
         let (coin_x, count_x, panel_width) = {
             let ui = RaylibRenderer::new(&mut d);
             let coin_x = 10 + ui.measure_text(&level_text, HUD_INFO_FONT) + 10;
-            let count_x = coin_x + HUD_COIN_WIDTH + 4;
+            let coin_width = HUD_COIN_TEXELS * HUD_COIN_SCALE as i32;
+            let count_x = coin_x + coin_width + 4;
             let panel_width = (ui
                 .measure_text(&score_text, HUD_SCORE_FONT)
                 .max(count_x + ui.measure_text(&count_text, HUD_INFO_FONT))
@@ -181,20 +190,20 @@ fn main() {
         // Pixel-snapped camera for the low-res canvas. The smooth camera is
         // ahead by at most half a canvas texel; that remainder is applied to
         // the blit below so motion still has full window-pixel granularity.
-        let zoom = 1.0 / GAME_UPSCALE as f32;
+        // Keeping zoom at 1 / TILE_SCALE makes one texel exactly one canvas
+        // pixel, so the upscale alone decides the sprite's on-screen size.
+        let zoom = 1.0 / TILE_SCALE;
         let cam = camera.camera(game_canvas_size, zoom);
-        // World pixels map 1:1 to window pixels after the upscale, so this
-        // remainder can be used directly as a blit offset.
-        let blit_shift = cam.target - camera.pos();
+        let blit_shift = (cam.target - camera.pos()) * (zoom * upscale as f32);
 
-        // First canvas: only the world. Its blit carries the smooth camera's
-        // sub-texel remainder, which would shake a fixed HUD plate.
+        // Low-res canvas: only the world. Its blit carries the smooth camera's
+        // sub-texel remainder, which would shake fixed HUD art.
         {
             let mut canvas_draw = d.begin_texture_mode(&thread, &mut game_canvas);
             let mut game = RaylibRenderer::new(&mut canvas_draw);
             game.clear(WALL_COLOR);
 
-            let view = camera.view_rect(screen);
+            let view = camera.view_rect(visible_world);
             game.world(cam, &mut |r| {
                 level.grid.draw(r, hue, view);
                 level.coins.draw(r, &level.grid, time, hue);
@@ -214,28 +223,8 @@ fn main() {
             });
         }
 
-        // Second canvas: the pixel-art HUD plate and coin. Still low-res, but
-        // blitted at an exact integer position so it cannot vibrate.
-        {
-            let mut canvas_draw = d.begin_texture_mode(&thread, &mut hud_canvas);
-            let mut hud = RaylibRenderer::new(&mut canvas_draw);
-            hud.clear(render::Color::new(0, 0, 0, 0));
-
-            let canvas_scale = 1.0 / GAME_UPSCALE as f32;
-            draw_hud_panel(&mut hud, panel_width, HUD_PANEL_HEIGHT, hue, canvas_scale);
-            level.coins.draw_hud(
-                &mut hud,
-                coin_x / GAME_UPSCALE,
-                26 / GAME_UPSCALE,
-                time,
-                hue,
-                HUD_COIN_SCALE * canvas_scale,
-            );
-        }
-
-        // Blit the low-res canvases. The negative source height flips raylib's
-        // framebuffer texture so the images are upright. Only the world gets
-        // the sub-texel camera remainder; the HUD stays pixel-aligned.
+        // Blit the low-res world canvas. The negative source height flips
+        // raylib's framebuffer texture so the image is upright.
         d.clear_background(Color::new(
             WALL_COLOR.r,
             WALL_COLOR.g,
@@ -248,29 +237,21 @@ fn main() {
             Rectangle::new(
                 blit_shift.x,
                 blit_shift.y,
-                game_canvas_size.x * GAME_UPSCALE as f32,
-                game_canvas_size.y * GAME_UPSCALE as f32,
+                game_canvas_size.x * upscale as f32,
+                game_canvas_size.y * upscale as f32,
             ),
             Vector2::new(0.0, 0.0),
             0.0,
             Color::WHITE,
         );
-        d.draw_texture_pro(
-            hud_canvas.texture(),
-            Rectangle::new(0.0, 0.0, game_canvas_size.x, -game_canvas_size.y),
-            Rectangle::new(
-                0.0,
-                0.0,
-                game_canvas_size.x * GAME_UPSCALE as f32,
-                game_canvas_size.y * GAME_UPSCALE as f32,
-            ),
-            Vector2::new(0.0, 0.0),
-            0.0,
-            Color::WHITE,
-        );
-
-        // Third canvas: only the text, drawn at real window resolution.
+        // Real-resolution UI: HUD plate, coin, and text. The plate and coin use
+        // fixed 2px-per-texel scales, exactly like the coin did before, so they
+        // stay crisp and identical at every game upscale factor.
         let mut ui = RaylibRenderer::new(&mut d);
+        draw_hud_panel(&mut ui, panel_width, HUD_PANEL_HEIGHT, hue, HUD_COIN_SCALE);
+        level
+            .coins
+            .draw_hud(&mut ui, coin_x, 26, time, hue, HUD_COIN_SCALE);
         ui.text(
             &score_text,
             10.0,
@@ -305,69 +286,45 @@ fn main() {
 /// Opaque, pixel-art plate behind the top-left HUD so level coins cannot be
 /// mistaken for the counter gem. The bright frame and corner accents are tinted
 /// by the current hue while the plate itself is pure black.
-fn draw_hud_panel(d: &mut dyn Renderer, width: i32, height: i32, hue: Hue, scale: f32) {
+fn draw_hud_panel(d: &mut dyn Renderer, width_px: i32, height_px: i32, hue: Hue, texel: f32) {
     let black = hue.tint(PALETTE.background);
     let edge = hue.tint(PALETTE.hud_score);
     let shadow = hue.tint(PALETTE.dart_outline);
 
-    // Work directly in canvas texels. Scaling the old screen-space geometry
-    // and then rounding made the one-texel inset land on the same row/column
-    // as the outer frame, so the bottom and sides lost one of their lines.
-    let width = (width as f32 * scale).round().max(4.0) as i32;
-    let height = (height as f32 * scale).round().max(4.0) as i32;
-    let border = (2.0 * scale).round().max(1.0) as i32;
-    let inset = (1.0 * scale).round().max(1.0) as i32;
-    let corner = (5.0 * scale).round().max(1.0) as i32;
+    // Work in design texels, exactly like the HUD coin, then scale every rect
+    // to real window pixels. This keeps the plate crisp at any game upscale.
+    let width = (width_px as f32 / texel).round().max(4.0) as i32;
+    let height = (height_px as f32 / texel).round().max(4.0) as i32;
+    let border = 1;
+    let inset = 1;
+    let corner = (5.0 / texel).round().max(1.0) as i32;
+    let px = |value: i32| value as f32 * texel;
 
-    d.rect(0.0, 0.0, width as f32, height as f32, black);
+    d.rect(0.0, 0.0, px(width), px(height), black);
 
     // Outer frame, one border thick on every side.
-    d.rect(0.0, 0.0, width as f32, border as f32, edge);
-    d.rect(
-        0.0,
-        (height - border) as f32,
-        width as f32,
-        border as f32,
-        edge,
-    );
-    d.rect(0.0, 0.0, border as f32, height as f32, edge);
-    d.rect(
-        (width - border) as f32,
-        0.0,
-        border as f32,
-        height as f32,
-        edge,
-    );
+    d.rect(0.0, 0.0, px(width), px(border), edge);
+    d.rect(0.0, px(height - border), px(width), px(border), edge);
+    d.rect(0.0, 0.0, px(border), px(height), edge);
+    d.rect(px(width - border), 0.0, px(border), px(height), edge);
 
     // Inner frame sits just inside it, including the bottom and both sides.
     let inner_w = width - 2 * border;
     let inner_h = height - 2 * border;
+    d.rect(px(border), px(border), px(inner_w), px(inset), shadow);
     d.rect(
-        border as f32,
-        border as f32,
-        inner_w as f32,
-        inset as f32,
+        px(border),
+        px(height - border - inset),
+        px(inner_w),
+        px(inset),
         shadow,
     );
+    d.rect(px(border), px(border), px(inset), px(inner_h), shadow);
     d.rect(
-        border as f32,
-        (height - border - inset) as f32,
-        inner_w as f32,
-        inset as f32,
-        shadow,
-    );
-    d.rect(
-        border as f32,
-        border as f32,
-        inset as f32,
-        inner_h as f32,
-        shadow,
-    );
-    d.rect(
-        (width - border - inset) as f32,
-        border as f32,
-        inset as f32,
-        inner_h as f32,
+        px(width - border - inset),
+        px(border),
+        px(inset),
+        px(inner_h),
         shadow,
     );
 
@@ -378,15 +335,43 @@ fn draw_hud_panel(d: &mut dyn Renderer, width: i32, height: i32, hue: Hue, scale
         (0, height - corner),
         (width - corner, height - corner),
     ] {
-        d.rect(cx as f32, cy as f32, corner as f32, corner as f32, edge);
+        d.rect(px(cx), px(cy), px(corner), px(corner), edge);
     }
+}
+
+/// Lowest canvas resolution the game is authored for. Every upscale level is
+/// a multiple of this, so stepping up does not change the visible world.
+fn base_canvas_size() -> Vec2 {
+    Vec2::new(
+        MIN_WINDOW_WIDTH as f32 / MIN_UPSCALE as f32,
+        MIN_WINDOW_HEIGHT as f32 / MIN_UPSCALE as f32,
+    )
+}
+
+/// Picks the largest upscale that still leaves at least the base canvas
+/// resolution on both axes. The margins give separate up/down thresholds so
+/// resizing near a boundary cannot flicker between two scales.
+fn choose_upscale(screen: Vec2, current: i32) -> i32 {
+    let base = base_canvas_size();
+    let fits = |level: i32, margin: f32| {
+        screen.x >= base.x * level as f32 * margin && screen.y >= base.y * level as f32 * margin
+    };
+
+    let mut scale = current;
+    while fits(scale + 1, SCALE_UP_MARGIN) {
+        scale += 1;
+    }
+    while scale > MIN_UPSCALE && !fits(scale, SCALE_DOWN_MARGIN) {
+        scale -= 1;
+    }
+    scale
 }
 
 /// Size of the low-resolution game canvas for a given window size. We round
 /// up so the upscaled image always covers the whole window, even when the
-/// window dimensions are not multiples of `GAME_UPSCALE`.
-fn scaled_canvas_size(screen: Vec2) -> Vec2 {
-    let scale = GAME_UPSCALE as f32;
+/// window dimensions are not multiples of the upscale factor.
+fn scaled_canvas_size(screen: Vec2, upscale: i32) -> Vec2 {
+    let scale = upscale as f32;
     Vec2::new((screen.x / scale).ceil(), (screen.y / scale).ceil())
 }
 

@@ -250,13 +250,16 @@ fn panel_for(dir: Direction) -> GratePanel {
 fn draw_panel_background(d: &mut dyn Renderer, art: &GrateArt, dir: Direction, hue: Hue) {
     let panel = panel_for(dir);
     let length = TILE_TEXTURE_SIZE as i32;
-    panel.rect(
+    let (w, h) = match panel.dir {
+        Direction::Up | Direction::Down => (length as f32, panel.depth as f32),
+        Direction::Left | Direction::Right => (panel.depth as f32, length as f32),
+    };
+    art.rect(
         d,
-        art,
-        0,
-        0,
-        length,
-        panel.depth,
+        panel.origin_x,
+        panel.origin_y,
+        w,
+        h,
         hue.tint(PALETTE.background),
     );
 }
@@ -408,30 +411,6 @@ struct GratePanel {
     origin_x: f32,
     origin_y: f32,
     depth: i32,
-}
-
-impl GratePanel {
-    fn rect(
-        &self,
-        d: &mut dyn Renderer,
-        art: &GrateArt,
-        u: i32,
-        v: i32,
-        du: i32,
-        dv: i32,
-        color: Color,
-    ) {
-        // `u` runs along the wall face; `v` measures inward from the face (0)
-        // toward the wall (depth). Rotate that local layout for each face.
-        let (x, y, w, h) = match self.dir {
-            Direction::Up => (u as f32, v as f32, du as f32, dv as f32),
-            Direction::Down => (u as f32, (self.depth - v - dv) as f32, du as f32, dv as f32),
-            Direction::Left => (v as f32, u as f32, dv as f32, du as f32),
-            Direction::Right => ((self.depth - v - dv) as f32, u as f32, dv as f32, du as f32),
-        };
-
-        art.rect(d, self.origin_x + x, self.origin_y + y, w, h, color);
-    }
 }
 
 #[cfg(test)]

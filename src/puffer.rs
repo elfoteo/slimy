@@ -585,7 +585,8 @@ fn draw_fish(
     // for a bob animation. The small fish has no body frame: its spikes sit
     // directly against the body.
     let colors = FishColors::new(grays, hue);
-    draw_puffer_sprite(d, &art, cx, cy, body, body, spikes, 1.0, &colors);
+    let body = Rect::new(cx - body * 0.5, cy - body * 0.5, body, body);
+    draw_puffer_sprite(d, &art, body, spikes, 1.0, &colors);
 }
 
 fn draw_inflated(d: &mut dyn Renderer, grid: &Grid, cell: (i32, i32), scale: f32, hue: Hue) {
@@ -603,12 +604,10 @@ fn draw_inflated(d: &mut dyn Renderer, grid: &Grid, cell: (i32, i32), scale: f32
         corner_spikes: true,
     };
 
+    let body = Rect::new(center - body * 0.5, center - body * 0.5, body, body);
     draw_puffer_sprite(
         d,
         &art,
-        center,
-        center,
-        body,
         body,
         spikes,
         1.0,
@@ -619,26 +618,22 @@ fn draw_inflated(d: &mut dyn Renderer, grid: &Grid, cell: (i32, i32), scale: f32
 fn draw_puffer_sprite(
     d: &mut dyn Renderer,
     art: &PixelArt,
-    cx: f32,
-    cy: f32,
-    body_w: f32,
-    body_h: f32,
+    body: Rect,
     spikes: SpikeStyle,
     corner: f32,
     colors: &FishColors,
 ) {
-    let body_w = body_w.max(4.0);
-    let body_h = body_h.max(4.0);
+    let cx = body.x + body.width * 0.5;
+    let cy = body.y + body.height * 0.5;
+    let body_w = body.width.max(4.0);
+    let body_h = body.height.max(4.0);
 
-    draw_spikes(d, art, cx, cy, body_w, body_h, spikes, colors);
+    draw_spikes(d, art, body, spikes, colors);
 
     draw_rounded_square(
         d,
         art,
-        cx - body_w * 0.5,
-        cy - body_h * 0.5,
-        body_w,
-        body_h,
+        Rect::new(cx - body_w * 0.5, cy - body_h * 0.5, body_w, body_h),
         corner,
         colors.body,
     );
@@ -695,15 +690,14 @@ fn draw_puffer_sprite(
 fn draw_spikes(
     d: &mut dyn Renderer,
     art: &PixelArt,
-    cx: f32,
-    cy: f32,
-    body_w: f32,
-    body_h: f32,
+    body: Rect,
     style: SpikeStyle,
     colors: &FishColors,
 ) {
-    let half_w = body_w * 0.5;
-    let half_h = body_h * 0.5;
+    let cx = body.x + body.width * 0.5;
+    let cy = body.y + body.height * 0.5;
+    let half_w = body.width * 0.5;
+    let half_h = body.height * 0.5;
     let length = style.length.max(1.0).round();
     let base_len = spike_base_length(length);
     let tip = SPIKE_TIP_WIDTH;
@@ -830,15 +824,12 @@ fn spike_offsets(half: f32, count: usize, spread: f32) -> Vec<f32> {
 fn draw_rounded_square(
     d: &mut dyn Renderer,
     art: &PixelArt,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    rect: Rect,
     corner: f32,
     color: Color,
 ) {
-    let rows = h.round().max(1.0) as i32;
-    let corner = corner.clamp(0.0, w.min(h) * 0.5);
+    let rows = rect.height.round().max(1.0) as i32;
+    let corner = corner.clamp(0.0, rect.width.min(rect.height) * 0.5);
 
     for row in 0..rows {
         let ry = row as f32;
@@ -848,9 +839,9 @@ fn draw_rounded_square(
         } else {
             0.0
         };
-        let row_w = (w - inset * 2.0).max(1.0);
+        let row_w = (rect.width - inset * 2.0).max(1.0);
 
-        art.rect(d, x + inset, y + ry, row_w, 1.0, color);
+        art.rect(d, rect.x + inset, rect.y + ry, row_w, 1.0, color);
     }
 }
 

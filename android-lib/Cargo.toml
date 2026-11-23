@@ -1,12 +1,12 @@
 [package]
-name = "dotm-android"
+name = "slimy-android"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "dotm"
+name = "slimy"
 path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
-dotm = { path = ".." }
+slimy = { path = ".." }

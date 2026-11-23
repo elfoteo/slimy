@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds a browser-ready WebAssembly bundle of DOTM.
+# Builds a browser-ready WebAssembly bundle of Slimy.
 #
-# Output: target/web/index.html, dotm.js, dotm.wasm
+# Output: target/web/index.html, slimy.js, slimy.wasm
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -40,13 +40,13 @@ export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$EM_ROOT/system \
 -I$EM_ROOT/system/lib/libc/musl/arch/generic"
 
 echo "==> Building $TARGET"
-cargo build --release --target "$TARGET" --bin dotm
+cargo build --release --target "$TARGET" --bin slimy
 
 OUT="$ROOT/target/web"
 mkdir -p "$OUT"
 cp "$ROOT/web/index.html" "$OUT/index.html"
-cp "$ROOT/target/$TARGET/release/dotm.js" "$OUT/dotm.js"
-cp "$ROOT/target/$TARGET/release/dotm.wasm" "$OUT/dotm.wasm"
+cp "$ROOT/target/$TARGET/release/slimy.js" "$OUT/slimy.js"
+cp "$ROOT/target/$TARGET/release/slimy.wasm" "$OUT/slimy.wasm"
 
 echo "==> Web bundle: $OUT"
 echo "Serve it over HTTP, for example:"

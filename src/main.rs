@@ -1,3 +1,3 @@
 fn main() {
-    dotm::run();
+    slimy::run();
 }

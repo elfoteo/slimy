@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
-    <title>DOTM</title>
+    <title>Slimy</title>
     <style>
       html,
       body {
@@ -38,7 +38,7 @@
   </head>
   <body>
     <canvas id="canvas" width="368" height="448" tabindex="1"></canvas>
-    <div id="status">Loading DOTM…</div>
+    <div id="status">Loading Slimy…</div>
 
     <script>
       const canvas = document.getElementById("canvas");
@@ -53,7 +53,7 @@
         },
         monitorRunDependencies: function (left) {
           if (left === 0) Module.setStatus("");
-          else Module.setStatus("Loading DOTM… (" + left + " remaining)");
+          else Module.setStatus("Loading Slimy… (" + left + " remaining)");
         },
         print: function (...args) {
           console.log(...args);
@@ -78,6 +78,6 @@
       });
       window.addEventListener("load", () => canvas.focus());
     </script>
-    <script src="dotm.js"></script>
+    <script src="slimy.js"></script>
   </body>
 </html>

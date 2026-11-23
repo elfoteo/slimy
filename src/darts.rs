@@ -573,9 +573,11 @@ fn draw_dart(d: &mut dyn Renderer, grid: &Grid, dart: &Dart, hue: Hue) {
         renderer: d,
         dir: dart.dir,
     };
-    let vector = dir_vector(dart.dir);
-    let cx = (8.0 + vector.x * dart.progress * TILE_TEXTURE_SIZE).round() as i32;
-    let cy = (8.0 + vector.y * dart.progress * TILE_TEXTURE_SIZE).round() as i32;
+    // Advance along the right-facing tile's local +x only. `FacingArt` then
+    // rotates that offset into the firing direction; shifting both cx and cy
+    // here would rotate the offset a second time and draw the dart sideways.
+    let cx = (8.0 + dart.progress * TILE_TEXTURE_SIZE).round() as i32;
+    let cy = 8;
 
     // No dark outline box: just the dart body, bright tip, and stone flanges.
     facing.rect(cx - 4, cy - 1, 6, 2, hue.tint_hazard(4));
@@ -849,6 +851,41 @@ mod tests {
             let pos = dart_position(&grid, dart);
             assert_eq!(pos.x, centre.x + vector.x * DART_SPAWN_PROGRESS * CELL_SIZE);
             assert_eq!(pos.y, centre.y + vector.y * DART_SPAWN_PROGRESS * CELL_SIZE);
+        }
+    }
+
+    #[test]
+    fn darts_are_drawn_along_their_firing_direction() {
+        let grid = Grid::filled(3, 3, CellType::Air, Vec2::new(0.0, 0.0));
+        let hue = Hue::from_degrees(179.0);
+
+        for dir in Direction::ALL {
+            let dart = Dart {
+                cell: (1, 1),
+                progress: DART_SPAWN_PROGRESS,
+                dir,
+            };
+            let mut recorder = RectRecorder::default();
+            draw_dart(&mut recorder, &grid, &dart, hue);
+
+            let tip = recorder
+                .rects
+                .iter()
+                .find(|(_, _, _, _, color)| *color == hue.tint_hazard(6))
+                .expect("dart tip is drawn");
+            let actual = Vec2::new(tip.0 + tip.2 * 0.5, tip.1 + tip.3 * 0.5);
+            let centre = dart_position(&grid, &dart);
+            let vector = dir_vector(dir);
+            // The bright tip is a two-texel rect starting one texel ahead of
+            // the dart centre, so its midpoint is three texels ahead.
+            let tip_center = DART_TIP_TEXELS + 1.0;
+            let expected = Vec2::new(
+                centre.x + vector.x * tip_center * TILE_SCALE,
+                centre.y + vector.y * tip_center * TILE_SCALE,
+            );
+
+            assert_eq!(actual.x, expected.x, "{dir:?} dart tip x");
+            assert_eq!(actual.y, expected.y, "{dir:?} dart tip y");
         }
     }
 

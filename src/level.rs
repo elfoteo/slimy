@@ -16,8 +16,57 @@ use crate::spikes::Spikes;
 const FACE_WIDTH: usize = 6;
 const FACE_HEIGHT: usize = 5;
 
-/// Number of faces carved into each level.
+/// Number of faces carved into a fully grown level.
 const FACES_PER_LEVEL: usize = 20;
+
+/// Face grid used for each level. Early levels grow inside a small patch of
+/// slots, so their rooms sit close together instead of sprawling across the
+/// full lattice.
+fn face_grid_for_level(number: u32) -> (usize, usize) {
+    match number {
+        1 => (3, 3),
+        2 => (4, 4),
+        3 => (5, 4),
+        _ => (FACE_WIDTH, FACE_HEIGHT),
+    }
+}
+
+/// Faces used to grow each level. The first levels are deliberately compact so
+/// the whole maze fits on screen; later levels ramp up to the full grid.
+fn faces_for_level(number: u32) -> usize {
+    let (width, height) = face_grid_for_level(number);
+    (6 + number.saturating_sub(1) as usize * 4)
+        .min(FACES_PER_LEVEL)
+        .min(width * height)
+}
+
+/// How many coins a level asks for. Early runs stay short instead of sending
+/// the player across the whole dungeon for twelve or more pickups.
+fn wanted_coins(number: u32) -> usize {
+    (4 + number as usize * 2).min(28)
+}
+
+/// Hazard budgets. The opening levels get a light sprinkling; the later levels
+/// reach the original dense gauntlets.
+fn wanted_spikes(number: u32) -> usize {
+    (6 + number as usize).min(36)
+}
+
+fn wanted_grates(number: u32) -> usize {
+    (3 + number as usize).min(22)
+}
+
+/// Longest spike wall allowed in the opening levels. Full room sides still
+/// teach the hazard, but the first few levels avoid the long corridor
+/// gauntlets that later levels use.
+fn max_spike_wall_for_level(number: u32) -> usize {
+    match number {
+        1 => 5,
+        2 => 6,
+        3 => 7,
+        _ => usize::MAX,
+    }
+}
 
 /// Size of the slot reserved for one room. Rooms are placed near the centre of
 /// their slot, so corridors between adjacent slots stay short.
@@ -129,12 +178,14 @@ impl Level {
     /// player are deterministically retried with a derived seed.
     pub fn generate(run_seed: u64, number: u32) -> Self {
         let base_seed = run_seed ^ (number as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let (face_width, face_height) = face_grid_for_level(number);
 
         for attempt in 0..32u64 {
             let seed = base_seed.wrapping_add(attempt.wrapping_mul(0xA24B_AED4_963E_E407));
             let mut rng = Rng::new(seed);
 
-            let layout = generate_layout(&mut rng, FACE_WIDTH, FACE_HEIGHT, FACES_PER_LEVEL);
+            let layout =
+                generate_layout(&mut rng, face_width, face_height, faces_for_level(number));
             let grid = build_grid(&layout.cells);
             let spawn = choose_spawn(&layout, &grid, &mut rng);
 
@@ -154,7 +205,8 @@ impl Level {
             let seed = base_seed.wrapping_add(attempt.wrapping_mul(0xA24B_AED4_963E_E407));
             let mut rng = Rng::new(seed);
 
-            let layout = generate_layout(&mut rng, FACE_WIDTH, FACE_HEIGHT, FACES_PER_LEVEL);
+            let layout =
+                generate_layout(&mut rng, face_width, face_height, faces_for_level(number));
             let grid = build_grid(&layout.cells);
             let spawn = choose_spawn(&layout, &grid, &mut rng);
 
@@ -170,10 +222,45 @@ impl Level {
         // Extremely unlikely: fall back to the base layout without the strict
         // hazard checks so generation still produces a playable level.
         let mut rng = Rng::new(base_seed);
-        let layout = generate_layout(&mut rng, FACE_WIDTH, FACE_HEIGHT, FACES_PER_LEVEL);
+        let layout = generate_layout(&mut rng, face_width, face_height, faces_for_level(number));
         let grid = build_grid(&layout.cells);
         let spawn = choose_spawn(&layout, &grid, &mut rng);
         finish_level_unchecked(&layout, grid, spawn, number, &mut rng)
+    }
+
+    /// Builds a hand-authored level from its parts.
+    ///
+    /// Tutorial levels use this instead of the procedural generator: their maps
+    /// are tiny, each one introduces exactly one idea, and every cell keeps a
+    /// single calm hue so the teaching art does not compete with the hazard.
+    pub fn from_parts(
+        grid: Grid,
+        coins: impl IntoIterator<Item = Point>,
+        grates: HashMap<Point, GrateFaces>,
+        darts: HashMap<Point, Direction>,
+        spawn: Point,
+        number: u32,
+    ) -> Self {
+        let hue = Hue::from_degrees(174.0);
+        let node_hues = grid
+            .walkable_cells()
+            .into_iter()
+            .map(|cell| (cell, hue))
+            .collect();
+        let seed = 0x5A17_5EED + number as u64;
+
+        Self {
+            spikes: Spikes::new(&grid, seed),
+            puffers: Puffers::new(&grid, seed ^ 0xA5A5_0000),
+            grates: Grates::new(grates, seed),
+            darts: Darts::new(darts),
+            effects: Effects::new(seed),
+            grid,
+            coins: Coins::new(coins),
+            spawn,
+            number,
+            node_hues,
+        }
     }
 
     /// Hue belonging to a stopping cell in the generation slide graph.
@@ -272,7 +359,7 @@ fn finish_level(
     // Turrets go last so every other hazard's placement and every solvability
     // check sees exactly the layout it was designed for. Placement validates
     // the final grid instead.
-    let dart_placements = place_darts(&mut grid, spawn, &reachable_after, &grates, rng);
+    let dart_placements = place_darts(&mut grid, spawn, &reachable_after, &grates, rng, number);
 
     let spikes = Spikes::new(&grid, rng.next_u64());
     let puffers = Puffers::new(&grid, rng.next_u64());
@@ -323,7 +410,7 @@ fn finish_level_unchecked(
         }
         coins = choose_coins(&grid, spawn, &safe, rng, number);
     }
-    let dart_placements = place_darts(&mut grid, spawn, &reachable, &grates, rng);
+    let dart_placements = place_darts(&mut grid, spawn, &reachable, &grates, rng, number);
     let spikes = Spikes::new(&grid, rng.next_u64());
     let puffers = Puffers::new(&grid, rng.next_u64());
     let darts = Darts::new(dart_placements);
@@ -427,7 +514,7 @@ fn choose_coins(
             .copied()
             .filter(|&(_, d, _)| d > near_cutoff)
             .collect();
-        if filtered.len() >= (10 + number as usize * 2).min(28).min(8) {
+        if filtered.len() >= wanted_coins(number).min(8) {
             candidates = filtered;
         }
     }
@@ -435,7 +522,7 @@ fn choose_coins(
     // Rank by exploration score first, while keeping deterministic ties.
     candidates.sort_by_key(|&(cell, distance, score)| (Reverse(score), Reverse(distance), cell));
 
-    let wanted = (10 + number as usize * 2).min(28).min(candidates.len());
+    let wanted = wanted_coins(number).min(candidates.len());
     if wanted == 0 {
         return Coins::new(Vec::new());
     }
@@ -579,6 +666,7 @@ fn place_spikes(
     corners.dedup();
     walls.sort_unstable();
     walls.dedup();
+    walls.retain(|wall| wall.len() <= max_spike_wall_for_level(number));
 
     rng.shuffle(&mut corners);
     rng.shuffle(&mut walls);
@@ -587,16 +675,20 @@ fn place_spikes(
     // stubs when a corridor side can be turned into a real gauntlet.
     walls.sort_by_key(|wall| Reverse(wall.len()));
 
-    let budget = (16 + number as usize * 2).min(36);
+    let budget = wanted_spikes(number);
     let mut placed = 0;
     let mut used = HashSet::new();
 
     // Leave room for at least one corner spike, then spend the rest on full
-    // walls. The final wall may overshoot the budget so it can stay intact.
+    // walls. A wall is only placed when it fits the remaining budget, so a long
+    // corridor cannot double the hazard count of an early level.
     let wall_target = budget.saturating_sub(1);
     for wall in &walls {
         if placed >= wall_target {
             break;
+        }
+        if wall.len() > budget - placed {
+            continue;
         }
         if wall.iter().all(|cell| !used.contains(cell)) {
             for &cell in wall {
@@ -692,7 +784,7 @@ fn place_grates(
     // Longest walls first, mirroring the spike gauntlets.
     walls.sort_by_key(|wall| Reverse(wall.len()));
 
-    let budget = (10 + number as usize).min(22);
+    let budget = wanted_grates(number);
     let mut placed = HashMap::new();
 
     // Spend most of the budget on intact walls, then top up with single cells.
@@ -700,6 +792,9 @@ fn place_grates(
     for wall in &walls {
         if placed.len() >= wall_target {
             break;
+        }
+        if wall.len() > budget - placed.len() {
+            continue;
         }
         if wall.iter().all(|cell| !placed.contains_key(cell)) {
             for &cell in wall {
@@ -780,7 +875,7 @@ fn choose_grate_faces(valid: &[Direction], rng: &mut Rng) -> GrateFaces {
 
 /// Number of pufferfish a level would like to place.
 fn wanted_puffers(number: u32) -> usize {
-    (3 + number as usize / 2).min(6)
+    (1 + number as usize / 2).min(6)
 }
 
 /// Cells that can host a pufferfish: an empty 3x3 floor area with at least one
@@ -914,18 +1009,24 @@ fn corridor_hits_spawn(grid: &Grid, from: Point, dir: Direction, spawn: Point) -
 ///
 /// Replacing a wall with a turret keeps the slide graph unchanged, so every
 /// hazard and collectible invariant from the rest of generation still holds.
-/// Each level gets one or two turrets, chosen from the seeded RNG. A turret
-/// fires into an air corridor of at least `MIN_FREE_TILES` and at most
-/// `MAX_FREE_TILES` cells, so the player can cross it in half a firing interval.
-/// Corridors containing the spawn are rejected outright.
+/// The first two levels get one turret; later levels get one or two, chosen
+/// from the seeded RNG. A turret fires into an air corridor of at least
+/// `MIN_FREE_TILES` and at most `MAX_FREE_TILES` cells, so the player can cross
+/// it in half a firing interval. Corridors containing the spawn are rejected.
 fn place_darts(
     grid: &mut Grid,
     spawn: Point,
     reachable: &HashSet<Point>,
     grates: &Grates,
     rng: &mut Rng,
+    number: u32,
 ) -> HashMap<Point, Direction> {
-    let wanted = rng.range_inclusive(1, 2);
+    // The opening levels introduce turrets one at a time.
+    let wanted = if number <= 2 {
+        1
+    } else {
+        rng.range_inclusive(1, 2)
+    };
     let mut candidates: Vec<(Point, Direction)> = Vec::new();
 
     for y in 1..grid.height() as i32 - 1 {
@@ -2093,6 +2194,26 @@ mod tests {
         let mut cells = level.grid.walkable_cells();
         cells.sort_unstable();
         cells
+    }
+
+    #[test]
+    fn early_levels_ramp_up_to_full_complexity() {
+        let slots = |number| {
+            let (width, height) = face_grid_for_level(number);
+            width * height
+        };
+
+        assert!(slots(1) < slots(2));
+        assert!(slots(2) < slots(3));
+        assert!(slots(3) < slots(4));
+        assert_eq!(faces_for_level(1), 6);
+        assert_eq!(faces_for_level(5), FACES_PER_LEVEL);
+
+        assert!(wanted_coins(1) < wanted_coins(5));
+        assert!(wanted_spikes(1) < wanted_spikes(5));
+        assert!(wanted_grates(1) < wanted_grates(5));
+        assert!(wanted_puffers(1) < wanted_puffers(5));
+        assert!(max_spike_wall_for_level(1) < max_spike_wall_for_level(4));
     }
 
     #[test]

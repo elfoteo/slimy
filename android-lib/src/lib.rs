@@ -1,7 +1,7 @@
-//! Thin Android `NativeActivity` entry point for DOTM.
+//! Thin Android `NativeActivity` entry point for Slimy.
 //!
-//! The game itself lives in the `dotm` rlib shared by the desktop and web
-//! binaries. Android loads this crate as `libdotm.so`, and raylib's native glue
+//! The game itself lives in the `slimy` rlib shared by the desktop and web
+//! binaries. Android loads this crate as `libslimy.so`, and raylib's native glue
 //! calls its C `main` on the `android_main` thread.
 
 #![cfg(target_os = "android")]
@@ -12,6 +12,6 @@ pub extern "C" fn main(
     _argc: std::ffi::c_int,
     _argv: *const *const std::ffi::c_char,
 ) -> std::ffi::c_int {
-    dotm::run();
+    slimy::run();
     0
 }

@@ -32,10 +32,10 @@ export ANDROID_HOME=/path/to/android-sdk   # or ANDROID_SDK_ROOT
 
 Or build a single ABI, e.g. `./scripts/build-android.sh arm64-v8a`.
 
-The APK is written to `target/android/dotm.apk`. Install it with:
+The APK is written to `target/android/slimy.apk`. Install it with:
 
 ```sh
-adb install -r target/android/dotm.apk
+adb install -r target/android/slimy.apk
 ```
 
 The signing key is generated on first build at `target/android/debug.keystore`
@@ -50,7 +50,7 @@ The signing key is generated on first build at `target/android/debug.keystore`
 
 ## Implementation notes
 
-- `android-lib/` is a thin `cdylib` named `dotm` that exports the C `main`
+- `android-lib/` is a thin `cdylib` named `slimy` that exports the C `main`
   raylib's Android backend calls from its `android_main` thread. The shared game
   library stays an `rlib`, also used by the desktop and web binaries.
 - On Android the raylib window is created at `0×0`, which makes its native
@@ -78,4 +78,4 @@ The signing key is generated on first build at `target/android/debug.keystore`
   an empty `libX11.so` stub for each ABI; nothing references it, so it is not
   recorded as a runtime dependency.
 - The manifest uses `android.app.NativeActivity` directly with
-  `android.app.lib_name = dotm`, so no Java/Kotlin code is required.
+  `android.app.lib_name = slimy`, so no Java/Kotlin code is required.

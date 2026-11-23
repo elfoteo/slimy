@@ -1,8 +1,8 @@
 # Web build
 
-DOTM can be compiled to WebAssembly with Emscripten. `scripts/build-web.sh`
+Slimy can be compiled to WebAssembly with Emscripten. `scripts/build-web.sh`
 builds the Rust `wasm32-unknown-emscripten` binary and copies the generated
-`dotm.js`, `dotm.wasm` and a small HTML shell into `target/web`.
+`slimy.js`, `slimy.wasm` and a small HTML shell into `target/web`.
 
 ## Requirements
 
@@ -40,7 +40,7 @@ not give it keyboard focus automatically.
 ## Implementation notes
 
 - The web binary is the same thin wrapper as the desktop one: it calls
-  `dotm::run()`. The game logic and renderer interface remain raylib-independent;
+  `slimy::run()`. The game logic and renderer interface remain raylib-independent;
   only the renderer backend and the composition root use raylib.
 - raylib's HTML5 backend uses Emscripten's GLFW port and `ASYNCIFY`. The build
   script passes the `EMCC_CFLAGS` required by `raylib-sys`, plus the Emscripten

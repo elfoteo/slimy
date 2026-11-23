@@ -9,7 +9,10 @@ use crate::palette::{Gray, Hue, PALETTE};
 use crate::render::{Renderer, Vec2};
 
 /// How long the warning lasts before the spikes fire.
-const WARNING_TIME: f32 = 0.5;
+///
+/// Matches the puffer's telegraph: a half-second was too short to reliably
+/// spot the warning and move away before the spikes fired.
+const WARNING_TIME: f32 = 0.8;
 /// How quickly the spikes extend once they fire.
 const EXTEND_TIME: f32 = 0.08;
 /// How long the spikes stay out before retracting.
@@ -399,14 +402,26 @@ mod tests {
     }
 
     #[test]
+    fn warning_gives_time_to_move_away() {
+        let grid = grid_with_spike();
+        let mut spikes = Spikes::new(&grid, 1);
+
+        assert!(!spikes.update(0.01, (1, 2), &grid, true));
+        assert!(!spikes.update(0.69, (1, 2), &grid, true));
+        assert!(matches!(
+            face_state(&spikes, (2, 2), (-1, 0)),
+            FaceState::Warning { .. }
+        ));
+    }
+
+    #[test]
     fn spike_stabs_after_warning_delay() {
         let grid = grid_with_spike();
         let mut spikes = Spikes::new(&grid, 1);
 
-        assert!(!spikes.update(0.25, (1, 2), &grid, true));
-        assert!(!spikes.update(0.25, (1, 2), &grid, true));
-        assert!(!spikes.update(0.24, (1, 2), &grid, true));
-        assert!(spikes.update(0.02, (1, 2), &grid, true));
+        assert!(!spikes.update(0.01, (1, 2), &grid, true));
+        assert!(!spikes.update(WARNING_TIME * 0.5, (1, 2), &grid, true));
+        assert!(spikes.update(WARNING_TIME * 0.5, (1, 2), &grid, true));
     }
 
     #[test]
@@ -414,9 +429,13 @@ mod tests {
         let grid = grid_with_spike();
         let mut spikes = Spikes::new(&grid, 1);
 
-        assert!(!spikes.update(0.25, (1, 2), &grid, true));
-        assert!(!spikes.update(0.30, (4, 4), &grid, true));
-        assert!(!spikes.update(0.30, (4, 4), &grid, true));
+        assert!(!spikes.update(0.01, (1, 2), &grid, true));
+        assert!(!spikes.update(WARNING_TIME * 0.5, (4, 4), &grid, true));
+        assert!(!spikes.update(WARNING_TIME * 0.5, (4, 4), &grid, true));
+        assert!(matches!(
+            face_state(&spikes, (2, 2), (-1, 0)),
+            FaceState::Extended { hit: false, .. }
+        ));
     }
 
     #[test]
@@ -425,9 +444,9 @@ mod tests {
         let mut spikes = Spikes::new(&grid, 1);
 
         // Start the warning, then leave before the spikes fire.
-        assert!(!spikes.update(0.25, (1, 2), &grid, true));
-        assert!(!spikes.update(0.30, (4, 4), &grid, true));
-        assert!(!spikes.update(0.25, (4, 4), &grid, true));
+        assert!(!spikes.update(0.01, (1, 2), &grid, true));
+        assert!(!spikes.update(WARNING_TIME * 0.5, (4, 4), &grid, true));
+        assert!(!spikes.update(WARNING_TIME * 0.5, (4, 4), &grid, true));
 
         // The spikes are still out, so stepping back into their cell kills.
         assert!(spikes.update(0.01, (1, 2), &grid, true));
@@ -437,20 +456,18 @@ mod tests {
     fn spikes_stay_out_for_the_hold_then_retract() {
         let grid = grid_with_spike();
 
-        // Still fatal just before the half-second hold ends.
+        // Still fatal just before the hold ends.
         let mut spikes = Spikes::new(&grid, 1);
-        assert!(!spikes.update(0.25, (1, 2), &grid, true));
-        assert!(!spikes.update(0.30, (4, 4), &grid, true));
-        assert!(!spikes.update(0.25, (4, 4), &grid, true));
-        assert!(spikes.update(0.49, (1, 2), &grid, true));
+        assert!(!spikes.update(0.01, (1, 2), &grid, true));
+        assert!(!spikes.update(WARNING_TIME, (4, 4), &grid, true));
+        assert!(spikes.update(EXTENDED_TIME * 0.98, (1, 2), &grid, true));
 
         // After the hold and retraction, they are harmless again.
         let mut spikes = Spikes::new(&grid, 1);
-        assert!(!spikes.update(0.25, (1, 2), &grid, true));
-        assert!(!spikes.update(0.30, (4, 4), &grid, true));
-        assert!(!spikes.update(0.25, (4, 4), &grid, true));
-        assert!(!spikes.update(0.51, (4, 4), &grid, true));
-        assert!(!spikes.update(0.08, (4, 4), &grid, true));
+        assert!(!spikes.update(0.01, (1, 2), &grid, true));
+        assert!(!spikes.update(WARNING_TIME, (4, 4), &grid, true));
+        assert!(!spikes.update(EXTENDED_TIME + 0.01, (4, 4), &grid, true));
+        assert!(!spikes.update(RETRACT_TIME + 0.01, (4, 4), &grid, true));
         assert!(!spikes.update(0.01, (1, 2), &grid, true));
     }
 
@@ -492,15 +509,15 @@ mod tests {
         let mut spikes = Spikes::new(&grid, 1);
 
         // Start the left face's warning.
-        assert!(!spikes.update(0.25, (1, 2), &grid, true));
+        assert!(!spikes.update(WARNING_TIME * 0.6, (1, 2), &grid, true));
 
         // Move to the right side. The left face keeps warning and the right
         // face starts its own fresh warning.
-        assert!(!spikes.update(0.10, (3, 2), &grid, true));
+        assert!(!spikes.update(WARNING_TIME * 0.6, (3, 2), &grid, true));
 
         // Finish the left face's warning. It fires harmlessly because the
-        // player is on the right now.
-        assert!(!spikes.update(0.40, (3, 2), &grid, true));
+        // player is on the right now, while the right face is still charging.
+        assert!(!spikes.update(WARNING_TIME * 0.5, (3, 2), &grid, true));
 
         // The left spike is still out while the right face is still charging.
         assert!(matches!(
@@ -513,6 +530,6 @@ mod tests {
         ));
 
         // The right face finishes its own warning and stabs the player.
-        assert!(spikes.update(0.10, (3, 2), &grid, true));
+        assert!(spikes.update(WARNING_TIME * 0.5, (3, 2), &grid, true));
     }
 }

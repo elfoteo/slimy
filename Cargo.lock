@@ -85,20 +85,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dotm"
-version = "0.1.0"
-dependencies = [
- "raylib",
-]
-
-[[package]]
-name = "dotm-android"
-version = "0.1.0"
-dependencies = [
- "dotm",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,6 +284,20 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "slimy"
+version = "0.1.0"
+dependencies = [
+ "raylib",
+]
+
+[[package]]
+name = "slimy-android"
+version = "0.1.0"
+dependencies = [
+ "slimy",
+]
 
 [[package]]
 name = "syn"

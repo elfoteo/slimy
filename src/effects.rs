@@ -20,6 +20,11 @@ const DEATH_PARTICLES: usize = 20;
 const DEATH_LIFE_MIN: f32 = 0.35;
 const DEATH_LIFE_MAX: f32 = 0.8;
 
+/// Bright gem motes thrown when the last coin is collected.
+const CLEAR_PARTICLES: usize = 36;
+const CLEAR_LIFE_MIN: f32 = 0.5;
+const CLEAR_LIFE_MAX: f32 = 1.0;
+
 /// One shared, pixel-art particle system for every lethal hazard.
 ///
 /// Puffers, spikes, and grates all spawn the same burst when they kill the
@@ -61,6 +66,30 @@ impl Effects {
             let speed = self.rng.range(40.0, 150.0);
             let life = self.rng.range(DEATH_LIFE_MIN, DEATH_LIFE_MAX);
             let gray = PALETTE.jelly[i % PALETTE.jelly.len()];
+            let size = self.rng.range(1.0, 3.0);
+
+            self.spawn(
+                pos,
+                Vec2::new(angle.cos() * speed, angle.sin() * speed),
+                life,
+                gray,
+                size,
+            );
+        }
+    }
+
+    /// Spawns gem-coloured motes for a completed level.
+    pub fn clear_burst(&mut self, pos: Vec2) {
+        for i in 0..CLEAR_PARTICLES {
+            let angle = std::f32::consts::TAU * i as f32 / CLEAR_PARTICLES as f32
+                + self.rng.range(-0.12, 0.12);
+            let speed = self.rng.range(60.0, 180.0);
+            let life = self.rng.range(CLEAR_LIFE_MIN, CLEAR_LIFE_MAX);
+            let gray = if i % 2 == 0 {
+                PALETTE.gem_light
+            } else {
+                PALETTE.gem_shadow
+            };
             let size = self.rng.range(1.0, 3.0);
 
             self.spawn(
@@ -210,6 +239,21 @@ mod tests {
                 .iter()
                 .all(|particle| PALETTE.jelly.contains(&particle.gray))
         );
+    }
+
+    #[test]
+    fn clear_burst_uses_the_gem_shades() {
+        let mut effects = Effects::new(1);
+        effects.clear_burst(Vec2::new(5.0, 6.0));
+
+        assert_eq!(effects.particles.len(), CLEAR_PARTICLES);
+        assert!(effects.particles.iter().all(|particle| {
+            particle.gray == PALETTE.gem_light || particle.gray == PALETTE.gem_shadow
+        }));
+        assert!(effects
+            .particles
+            .iter()
+            .all(|particle| particle.life >= CLEAR_LIFE_MIN));
     }
 
     #[test]

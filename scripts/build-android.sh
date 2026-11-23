@@ -5,7 +5,7 @@
 #   ./scripts/build-android.sh                 # all ABIs
 #   ./scripts/build-android.sh arm64-v8a       # one ABI
 #
-# Output: target/android/dotm.apk
+# Output: target/android/slimy.apk
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -53,7 +53,7 @@ mkdir -p "$STUB" "$JNI" "$WORK"
 # raylib-sys 6.0 hardcodes `-lX11` even when cross-compiling to Android
 # (it checks the build script's host OS instead of TARGET). Nothing on Android
 # references X11, so an empty stub shared library satisfies --as-needed.
-echo 'void dotm_x11_stub(void) {}' > "$STUB/x11.c"
+echo 'void slimy_x11_stub(void) {}' > "$STUB/x11.c"
 
 rust_target() {
     case "$1" in
@@ -84,14 +84,14 @@ for abi in "${ABIS[@]}"; do
 -C link-arg=-Wl,--version-script=$ROOT/android/export.map \
 -C link-arg=-L$STUB/$abi"
     echo "==> Building $abi ($target)"
-    cargo ndk -t "$abi" -P "$API" -o "$JNI" build --release -p dotm-android --lib
+    cargo ndk -t "$abi" -P "$API" -o "$JNI" build --release -p slimy-android --lib
     mkdir -p "$JNI/lib/$abi"
-    cp "$JNI/$abi/libdotm.so" "$JNI/lib/$abi/libdotm.so"
+    cp "$JNI/$abi/libslimy.so" "$JNI/lib/$abi/libslimy.so"
 done
 
-UNSIGNED="$WORK/dotm-unsigned.apk"
-ALIGNED="$WORK/dotm-aligned.apk"
-APK="$OUT/dotm.apk"
+UNSIGNED="$WORK/slimy-unsigned.apk"
+ALIGNED="$WORK/slimy-aligned.apk"
+APK="$OUT/slimy.apk"
 rm -f "$UNSIGNED" "$ALIGNED" "$APK"
 
 echo "==> Packaging APK"

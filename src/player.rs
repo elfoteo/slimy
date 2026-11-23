@@ -376,6 +376,18 @@ impl Player {
         self.pos
     }
 
+    /// Unscaled centre of the drawn jelly, for placing the real sprite in UI.
+    pub(crate) fn draw_center(&self) -> Vec2 {
+        let base_x = self.pos.x / TILE_SCALE;
+        let base_y = self.pos.y / TILE_SCALE;
+        let ax = (base_x - self.n.x * self.off).round();
+        let ay = (base_y - self.n.y * self.off).round();
+        Vec2::new(
+            (ax + self.n.x * JELLY_H * 0.5) * TILE_SCALE,
+            (ay + self.n.y * JELLY_H * 0.5) * TILE_SCALE,
+        )
+    }
+
     /// Unit direction of the current dash, or the most recent one at rest.
     pub fn direction(&self) -> Vec2 {
         if self.state == JellyState::Dash {

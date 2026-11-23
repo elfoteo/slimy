@@ -460,19 +460,21 @@ impl WallBorderMask {
     fn around(ctx: &TileContext) -> Self {
         // Open floor includes Puffer cells: a wall bordering a puffer tile
         // must still draw its outline, since the puffer is walkable floor.
-        let open = |dx: i32, dy: i32| matches!(
-            ctx.kind_at(dx, dy),
-            Some(CellType::Air) | Some(CellType::Puffer)
-        );
+        let open = |dx: i32, dy: i32| {
+            matches!(
+                ctx.kind_at(dx, dy),
+                Some(CellType::Air) | Some(CellType::Puffer)
+            )
+        };
         Self {
-            up:         ctx.neighbor_is_open(Direction::Up),
-            down:       ctx.neighbor_is_open(Direction::Down),
-            left:       ctx.neighbor_is_open(Direction::Left),
-            right:      ctx.neighbor_is_open(Direction::Right),
-            up_left:    open(-1, -1),
-            up_right:   open(1,  -1),
-            down_left:  open(-1,  1),
-            down_right: open(1,   1),
+            up: ctx.neighbor_is_open(Direction::Up),
+            down: ctx.neighbor_is_open(Direction::Down),
+            left: ctx.neighbor_is_open(Direction::Left),
+            right: ctx.neighbor_is_open(Direction::Right),
+            up_left: open(-1, -1),
+            up_right: open(1, -1),
+            down_left: open(-1, 1),
+            down_right: open(1, 1),
         }
     }
 }
@@ -535,7 +537,14 @@ fn draw_wall_borders(d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
         ctx.fill(d, 0.0, size - step, step, step, outer);
     }
     if mask.down_right && !mask.down && !mask.right {
-        ctx.fill(d, size - 2.0 * step, size - 2.0 * step, 2.0 * step, 2.0 * step, inner);
+        ctx.fill(
+            d,
+            size - 2.0 * step,
+            size - 2.0 * step,
+            2.0 * step,
+            2.0 * step,
+            inner,
+        );
         ctx.fill(d, size - step, size - step, step, step, outer);
     }
 }

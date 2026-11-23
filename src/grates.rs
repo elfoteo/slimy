@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::grid::{CELL_SIZE, Direction, Grid, TILE_SCALE, TILE_TEXTURE_SIZE};
+use crate::grid::{CELL_SIZE, CellType, Direction, Grid, TILE_SCALE, TILE_TEXTURE_SIZE};
 use crate::palette::{Gray, Hue, PALETTE};
 use crate::render::{Color, Renderer, Vec2};
 
@@ -20,28 +20,47 @@ fn grate_hole_at(u: i32) -> bool {
     )
 }
 
-/// Shade of the 4px section containing `v`, counted inward from the air.
+/// Wall-outline step of the 4px section containing `v`, counted inward from
+/// the air. Grates have no palette entries of their own.
 fn grate_section_gray(v: i32) -> Gray {
     if v < GRATE_SECTION_TEXELS {
-        PALETTE.grate_light
+        PALETTE.wall_outline
     } else {
-        PALETTE.grate_shadow
+        PALETTE.wall_outline_inner
     }
 }
 
-/// Frame colour. A one-pixel bright outline wraps the dark section on all four
-/// sides; every other frame texel uses the shade of its own section.
-fn grate_frame_gray(v: i32, u: i32, ends: GrateFrameEnds, size: i32) -> Gray {
-    let dark_rows = (GRATE_SECTION_TEXELS..GRATE_DEPTH_TEXELS as i32).contains(&v);
-    let top_edge = v == GRATE_SECTION_TEXELS - 1;
-    let bottom_edge = v == GRATE_DEPTH_TEXELS as i32;
-    let side_edge =
-        dark_rows && ((!ends.joins_low && u == 0) || (!ends.joins_high && u == size - 1));
-
-    if top_edge || bottom_edge || side_edge {
-        PALETTE.grate_frame
+/// Colour of one grate section: the light and dark wall-outline steps.
+fn grate_section_color(hue: Hue, v: i32) -> Color {
+    if v < GRATE_SECTION_TEXELS {
+        hue.tint_wall_outline()
     } else {
-        grate_section_gray(v)
+        hue.tint_wall_outline_inner()
+    }
+}
+
+/// Colour of one frame texel.
+///
+/// Dark-section side pixels, including the back border row, switch to the
+/// light wall outline when the tile alongside that side is air. Light-section
+/// side pixels do the opposite: beside a plain wall they turn dark, except for
+/// the frontmost row that still faces the grate's open direction.
+fn grate_frame_color(hue: Hue, v: i32, u: i32, ends: GrateFrameEnds, size: i32) -> Color {
+    let dark_section = (GRATE_SECTION_TEXELS..=GRATE_DEPTH_TEXELS as i32).contains(&v);
+    let light_section = (1..GRATE_SECTION_TEXELS).contains(&v);
+
+    let on_low_side = u == 0;
+    let on_high_side = u == size - 1;
+    let air_side = (ends.air_low && on_low_side) || (ends.air_high && on_high_side);
+    let wall_side = (!ends.joins_low && !ends.air_low && on_low_side)
+        || (!ends.joins_high && !ends.air_high && on_high_side);
+
+    if dark_section && air_side {
+        hue.tint_wall_outline()
+    } else if light_section && wall_side {
+        hue.tint_wall_outline_inner()
+    } else {
+        grate_section_color(hue, v)
     }
 }
 
@@ -190,7 +209,7 @@ impl Grates {
         for (&cell, grate) in &self.traps {
             let art = GrateArt::cell(grid, cell);
             draw_cell_patterns(d, &art, grate.faces, hue);
-            draw_grate_outlines(d, self, &art, cell, grate.faces, hue);
+            draw_grate_outlines(d, self, grid, &art, cell, grate.faces, hue);
         }
     }
 
@@ -299,8 +318,8 @@ fn draw_cell_patterns(d: &mut dyn Renderer, art: &GrateArt, faces: GrateFaces, h
                 continue;
             };
 
-            if let Some(gray) = grate_texel_gray(u, v) {
-                art.rect(d, x as f32, y as f32, 1.0, 1.0, hue.tint(gray));
+            if grate_texel_gray(u, v).is_some() {
+                art.rect(d, x as f32, y as f32, 1.0, 1.0, grate_section_color(hue, v));
             }
         }
     }
@@ -323,18 +342,28 @@ fn joins_along_face(grates: &Grates, cell: (i32, i32), dir: Direction, low: bool
     grates.has_face((cell.0 + dx, cell.1 + dy), dir)
 }
 
-/// Which ends of a panel are capped instead of joining the next wall cell.
+/// Whether the neighbouring cell along a face's end is open floor.
+fn end_touches_air(grid: &Grid, cell: (i32, i32), dir: Direction, low: bool) -> bool {
+    let side = if low { -1 } else { 1 };
+    let (dx, dy) = along_face_offset(dir, side);
+    grid.cell(cell.0 + dx, cell.1 + dy)
+        .is_some_and(|tile| matches!(tile.kind, CellType::Air | CellType::Puffer))
+}
+
+/// Which ends of a panel are capped instead of joining the next wall cell,
+/// and whether each exposed side faces open floor.
 #[derive(Clone, Copy, Debug)]
 struct GrateFrameEnds {
     joins_low: bool,
     joins_high: bool,
+    air_low: bool,
+    air_high: bool,
 }
 
 /// Whether a texel lies on the two-pixel frame around a grate housing.
 ///
 /// The frame keeps the simple edge test: the first two rows and last two rows
-/// of the panel, plus the two end columns when they are not joined. Its colour
-/// comes from the section it borders, so no separate outline shade is needed.
+/// of the panel, plus the two end columns when they are not joined.
 fn grate_frame_at(v: i32, u: i32, ends: GrateFrameEnds, depth: i32, size: i32) -> bool {
     if v > depth {
         return false;
@@ -347,14 +376,18 @@ fn grate_frame_at(v: i32, u: i32, ends: GrateFrameEnds, depth: i32, size: i32) -
     along_edges || capped_low || capped_high
 }
 
-/// Draws the frame around each grate housing in the section's own colour.
+/// Fills the frame around each grate housing with its section's outline colour.
 ///
-/// Texels are assigned to the nearest active face, the same way the bars are,
-/// so two grates on one wall cell miter cleanly instead of drawing a cross.
-/// End caps are suppressed when the next wall cell continues the same face.
+/// A dark-section side border switches to the light outline when the tile
+/// outside that side is air; a light-section side border switches to the dark
+/// outline beside a plain wall, except for its frontmost row. Both rules apply
+/// independently for each side. Texels are assigned to the nearest active
+/// face, the same way the bars are, so two grates on one wall cell miter
+/// cleanly instead of drawing a cross.
 fn draw_grate_outlines(
     d: &mut dyn Renderer,
     grates: &Grates,
+    grid: &Grid,
     art: &GrateArt,
     cell: (i32, i32),
     faces: GrateFaces,
@@ -371,6 +404,8 @@ fn draw_grate_outlines(
                 GrateFrameEnds {
                     joins_low: joins_along_face(grates, cell, dir, true),
                     joins_high: joins_along_face(grates, cell, dir, false),
+                    air_low: end_touches_air(grid, cell, dir, true),
+                    air_high: end_touches_air(grid, cell, dir, false),
                 },
             )
         })
@@ -399,7 +434,7 @@ fn draw_grate_outlines(
                 y as f32,
                 1.0,
                 1.0,
-                hue.tint(grate_frame_gray(v, u, ends, size)),
+                grate_frame_color(hue, v, u, ends, size),
             );
         }
     }
@@ -439,6 +474,17 @@ mod tests {
         GrateFrameEnds {
             joins_low,
             joins_high,
+            air_low: false,
+            air_high: false,
+        }
+    }
+
+    fn air_ends(air_low: bool, air_high: bool) -> GrateFrameEnds {
+        GrateFrameEnds {
+            joins_low: false,
+            joins_high: false,
+            air_low,
+            air_high,
         }
     }
 
@@ -498,8 +544,11 @@ mod tests {
     #[test]
     fn grate_sections_have_three_centered_holes() {
         assert_eq!(GRATE_DEPTH_TEXELS, 8.0);
-        assert_eq!(PALETTE.grate_shadow, 150);
-        assert_eq!(PALETTE.grate_light, 240);
+        assert_eq!(grate_section_gray(0), PALETTE.wall_outline);
+        assert_eq!(
+            grate_section_gray(GRATE_SECTION_TEXELS),
+            PALETTE.wall_outline_inner
+        );
 
         // BBB..BB..BB..BBB: three 2px holes with 3px end bars and 2px gaps.
         let holes = [3, 4, 7, 8, 11, 12];
@@ -508,11 +557,7 @@ mod tests {
         }
 
         for v in 0..GRATE_DEPTH_TEXELS as i32 {
-            let section_gray = if v < GRATE_SECTION_TEXELS {
-                PALETTE.grate_light
-            } else {
-                PALETTE.grate_shadow
-            };
+            let section_gray = grate_section_gray(v);
             let is_hole_row = v % GRATE_SECTION_TEXELS == GRATE_HOLE_ROW_IN_SECTION;
 
             // u=0 is a bar, so it is coloured on every row.
@@ -555,35 +600,93 @@ mod tests {
         assert!(grate_frame_at(2, size - 2, ends(true, false), depth, size));
         assert!(!grate_frame_at(2, size - 1, joined, depth, size));
 
-        // A 1px bright outline wraps all four sides of the dark section.
-        assert_eq!(grate_frame_gray(0, 8, joined, size), PALETTE.grate_light);
-        assert_eq!(
-            grate_frame_gray(GRATE_SECTION_TEXELS - 1, 8, joined, size),
-            PALETTE.grate_frame
-        );
-        assert_eq!(
-            grate_frame_gray(depth, 8, joined, size),
-            PALETTE.grate_frame
-        );
+        let hue = Hue::from_degrees(174.0);
+        let light_outline = hue.tint_wall_outline();
+        let dark_outline = hue.tint_wall_outline_inner();
 
-        let low_cap = ends(false, true);
+        // Every frame texel uses only its section's wall-outline colour.
+        assert_eq!(grate_frame_color(hue, 0, 8, joined, size), light_outline);
         assert_eq!(
-            grate_frame_gray(GRATE_SECTION_TEXELS, 0, low_cap, size),
-            PALETTE.grate_frame
+            grate_frame_color(hue, GRATE_SECTION_TEXELS - 1, 8, joined, size),
+            light_outline
         );
         assert_eq!(
-            grate_frame_gray(GRATE_SECTION_TEXELS, 1, low_cap, size),
-            PALETTE.grate_shadow
+            grate_frame_color(hue, GRATE_SECTION_TEXELS, 8, joined, size),
+            dark_outline
+        );
+        assert_eq!(grate_frame_color(hue, depth, 8, joined, size), dark_outline);
+    }
+
+    #[test]
+    fn dark_section_side_pixels_lighten_only_on_air_facing_sides() {
+        let hue = Hue::from_degrees(174.0);
+        let size = TILE_TEXTURE_SIZE as i32;
+        let light = hue.tint_wall_outline();
+        let dark = hue.tint_wall_outline_inner();
+        let v = GRATE_SECTION_TEXELS + 1;
+
+        let enclosed = ends(false, false);
+        let low_air = air_ends(true, false);
+        let high_air = air_ends(false, true);
+        let both_air = air_ends(true, true);
+
+        // No air: dark-section border stays dark.
+        assert_eq!(grate_frame_color(hue, v, 0, enclosed, size), dark);
+        assert_eq!(grate_frame_color(hue, v, size - 1, enclosed, size), dark);
+
+        // Each side is checked on its own.
+        assert_eq!(grate_frame_color(hue, v, 0, low_air, size), light);
+        assert_eq!(grate_frame_color(hue, v, size - 1, low_air, size), dark);
+        assert_eq!(grate_frame_color(hue, v, 0, high_air, size), dark);
+        assert_eq!(grate_frame_color(hue, v, size - 1, high_air, size), light);
+        assert_eq!(grate_frame_color(hue, v, 0, both_air, size), light);
+        assert_eq!(grate_frame_color(hue, v, size - 1, both_air, size), light);
+
+        // Only the outermost border column changes, from the first dark row
+        // through the back border. The inner cap column keeps its shade.
+        assert_eq!(grate_frame_color(hue, v, 1, low_air, size), dark);
+        assert_eq!(grate_frame_color(hue, v, size - 2, high_air, size), dark);
+        assert_eq!(
+            grate_frame_color(hue, GRATE_SECTION_TEXELS - 1, 0, low_air, size),
+            light
         );
         assert_eq!(
-            grate_frame_gray(GRATE_SECTION_TEXELS, 0, joined, size),
-            PALETTE.grate_shadow
+            grate_frame_color(hue, GRATE_DEPTH_TEXELS as i32, 0, low_air, size),
+            light
         );
-        let high_cap = ends(true, false);
+    }
+
+    #[test]
+    fn light_section_side_pixels_darken_only_beside_plain_walls() {
+        let hue = Hue::from_degrees(174.0);
+        let size = TILE_TEXTURE_SIZE as i32;
+        let light = hue.tint_wall_outline();
+        let dark = hue.tint_wall_outline_inner();
+
+        let plain_wall = ends(false, false);
+        let low_air = air_ends(true, false);
+        let high_air = air_ends(false, true);
+        let low_joined = ends(true, false);
+
+        // Beside a wall, the three rows behind the frontmost one turn dark.
+        assert_eq!(grate_frame_color(hue, 0, 0, plain_wall, size), light);
+        assert_eq!(grate_frame_color(hue, 1, 0, plain_wall, size), dark);
+        assert_eq!(grate_frame_color(hue, 2, 0, plain_wall, size), dark);
         assert_eq!(
-            grate_frame_gray(GRATE_DEPTH_TEXELS as i32 - 1, size - 1, high_cap, size),
-            PALETTE.grate_frame
+            grate_frame_color(hue, GRATE_SECTION_TEXELS - 1, 0, plain_wall, size),
+            dark
         );
+        assert_eq!(grate_frame_color(hue, 2, size - 1, plain_wall, size), dark);
+
+        // Only the outer border column changes; the inner cap stays light.
+        assert_eq!(grate_frame_color(hue, 2, 1, plain_wall, size), light);
+        assert_eq!(grate_frame_color(hue, 2, size - 2, plain_wall, size), light);
+
+        // Air beside a side keeps the light section light, as does a grate
+        // panel that continues past the side.
+        assert_eq!(grate_frame_color(hue, 2, 0, low_air, size), light);
+        assert_eq!(grate_frame_color(hue, 2, size - 1, high_air, size), light);
+        assert_eq!(grate_frame_color(hue, 2, 0, low_joined, size), light);
     }
 
     #[test]
@@ -596,5 +699,188 @@ mod tests {
         assert!(joins_along_face(&grates, (3, 2), Direction::Up, true));
         assert!(!joins_along_face(&grates, (2, 2), Direction::Up, true));
         assert!(!joins_along_face(&grates, (3, 2), Direction::Up, false));
+    }
+
+    #[derive(Default)]
+    struct RectRecorder {
+        rects: Vec<(f32, f32, f32, f32, Color)>,
+    }
+
+    impl Renderer for RectRecorder {
+        fn clear(&mut self, _color: Color) {}
+
+        fn rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: Color) {
+            self.rects.push((x, y, width, height, color));
+        }
+
+        fn text(&mut self, _text: &str, _x: f32, _y: f32, _size: i32, _color: Color) {}
+
+        fn measure_text(&self, _text: &str, _size: i32) -> i32 {
+            0
+        }
+
+        fn world(
+            &mut self,
+            _camera: crate::render::Camera,
+            draw: &mut dyn FnMut(&mut dyn Renderer),
+        ) {
+            draw(self);
+        }
+    }
+
+    fn color_at(rects: &[(f32, f32, f32, f32, Color)], x: f32, y: f32) -> Option<Color> {
+        rects.iter().rev().find_map(|(rx, ry, rw, rh, color)| {
+            (x >= *rx && x < *rx + *rw && y >= *ry && y < *ry + *rh).then_some(*color)
+        })
+    }
+
+    #[test]
+    fn grate_uses_only_the_two_wall_outline_colors() {
+        // WALL | WALL | WALL
+        // WALL | GRATE | AIR
+        // AIR  | AIR   | AIR
+        let mut grid = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
+        grid.set(2, 1, CellType::Air);
+        grid.set(1, 2, CellType::Air);
+        grid.set(2, 2, CellType::Air);
+
+        let mut faces = GrateFaces::empty();
+        faces.insert(Direction::Right);
+        faces.insert(Direction::Down);
+        let grates = Grates::new(HashMap::from([((1, 1), faces)]), 1);
+        let hue = Hue::from_degrees(174.0);
+        let mut recorder = RectRecorder::default();
+        grates.draw(&mut recorder, &grid, hue);
+
+        let left = CELL_SIZE;
+        let texel = |n: f32| left + (n + 0.5) * TILE_SCALE;
+        let light = hue.tint_wall_outline();
+        let dark = hue.tint_wall_outline_inner();
+        let background = hue.tint(PALETTE.background);
+
+        // Openings and the light section's frame use the light wall outline.
+        assert_eq!(
+            color_at(&recorder.rects, texel(15.0), texel(8.0)),
+            Some(light)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(8.0), texel(15.0)),
+            Some(light)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(12.0), texel(8.0)),
+            Some(light)
+        );
+
+        // Dark-section bars and their frame use the dark wall outline.
+        assert_eq!(
+            color_at(&recorder.rects, texel(9.0), texel(9.0)),
+            Some(dark)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(7.0), texel(7.0)),
+            Some(dark)
+        );
+
+        // Holes stay black, including where two panels meet at a corner.
+        assert_eq!(
+            color_at(&recorder.rects, texel(13.0), texel(12.0)),
+            Some(background)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(12.0), texel(13.0)),
+            Some(background)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(7.0), texel(9.0)),
+            Some(background)
+        );
+
+        // No third colour appears in any per-texel grate rect.
+        for &(_, _, w, h, color) in &recorder.rects {
+            if w == TILE_SCALE && h == TILE_SCALE {
+                assert!(
+                    color == light || color == dark,
+                    "unexpected grate colour {color:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dark_section_side_border_tracks_its_own_air_neighbor() {
+        let mut grid = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
+        grid.set(2, 1, CellType::Air); // face opens this way
+        grid.set(1, 2, CellType::Air); // high side is exposed to air
+        // The cell above stays wall, so the low side is not exposed.
+
+        let mut faces = GrateFaces::empty();
+        faces.insert(Direction::Right);
+        let grates = Grates::new(HashMap::from([((1, 1), faces)]), 1);
+        let hue = Hue::from_degrees(174.0);
+        let mut recorder = RectRecorder::default();
+        grates.draw(&mut recorder, &grid, hue);
+
+        let left = CELL_SIZE;
+        let texel = |n: f32| left + (n + 0.5) * TILE_SCALE;
+        let light = hue.tint_wall_outline();
+        let dark = hue.tint_wall_outline_inner();
+
+        // Low side faces a wall: its dark-section border stays dark.
+        assert_eq!(
+            color_at(&recorder.rects, texel(9.0), texel(0.0)),
+            Some(dark)
+        );
+        // With air on a side, the border lightens all the way through the
+        // last dark row and its back-border pixel.
+        assert_eq!(
+            color_at(&recorder.rects, texel(8.0), texel(15.0)),
+            Some(light)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(7.0), texel(15.0)),
+            Some(light)
+        );
+        // High side faces air: its dark-section border lightens.
+        assert_eq!(
+            color_at(&recorder.rects, texel(9.0), texel(15.0)),
+            Some(light)
+        );
+        // Light section beside a wall: the frontmost pixel stays light, the
+        // three behind it turn dark.
+        assert_eq!(
+            color_at(&recorder.rects, texel(15.0), texel(0.0)),
+            Some(light)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(14.0), texel(0.0)),
+            Some(dark)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(13.0), texel(0.0)),
+            Some(dark)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(12.0), texel(0.0)),
+            Some(dark)
+        );
+
+        // Light section beside air stays light, including the same three rows.
+        assert_eq!(
+            color_at(&recorder.rects, texel(15.0), texel(15.0)),
+            Some(light)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(14.0), texel(15.0)),
+            Some(light)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(13.0), texel(15.0)),
+            Some(light)
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(12.0), texel(15.0)),
+            Some(light)
+        );
     }
 }

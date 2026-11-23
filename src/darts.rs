@@ -247,6 +247,13 @@ fn is_open(grid: &Grid, cell: (i32, i32)) -> bool {
         .is_some_and(|tile| matches!(tile.kind, CellType::Air | CellType::Puffer))
 }
 
+/// Whether `cell` is a solid block (wall, spike, or another dart turret).
+/// Grates live on wall cells, so they are covered by `Wall` here.
+fn is_solid(grid: &Grid, cell: (i32, i32)) -> bool {
+    grid.cell(cell.0, cell.1)
+        .is_some_and(|tile| matches!(tile.kind, CellType::Wall | CellType::Spike | CellType::Dart))
+}
+
 /// Whether a dart may occupy `cell`. An expanded puffer's 3x3 area behaves like
 /// a solid tile for projectiles even though the grid cells underneath are air.
 fn dart_passable(grid: &Grid, puffers: &Puffers, cell: (i32, i32)) -> bool {
@@ -260,7 +267,6 @@ fn dir_vector(dir: Direction) -> Vec2 {
 
 /// Sides of a right-facing sprite, in screen directions. Local `+y` is the
 /// firing direction turned clockwise, so local top is the left-hand neighbour.
-#[allow(dead_code)]
 fn local_sides(dir: Direction) -> (Direction, Direction) {
     match dir {
         Direction::Right => (Direction::Up, Direction::Down),
@@ -374,8 +380,9 @@ impl FacingArt<'_> {
 ///
 /// The cavity is centered in the tile (y = 2..13, 12 texels tall), leaving
 /// 2 texels on top and bottom so the air-facing wall double outline
-/// drawn by [`draw_wall_borders`] runs continuously across the tile.
-/// Solid wall joins remain clean masonry without broken frame lines.
+/// drawn by [`draw_wall_borders`] runs continuously across the tile. The back
+/// keeps the same margin beside solid blocks, where the dart layer supplies
+/// the outline itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TurretFrame {
     cavity_x: i32,
@@ -386,12 +393,16 @@ struct TurretFrame {
 
 impl TurretFrame {
     fn around(grid: &Grid, cell: (i32, i32), dir: Direction) -> Self {
-        let open = |d: Direction| {
+        // The back edge gets the same two-texel margin next to any neighbour,
+        // whether it is open floor or a solid block such as a wall, grate or
+        // spike. Only a missing neighbour outside the grid keeps the old inset.
+        let outlined = |d: Direction| {
             let (dx, dy) = d.delta();
-            is_open(grid, (cell.0 + dx, cell.1 + dy))
+            let neighbour = (cell.0 + dx, cell.1 + dy);
+            is_open(grid, neighbour) || is_solid(grid, neighbour)
         };
 
-        let cavity_x = if open(dir.opposite()) { 2 } else { 3 };
+        let cavity_x = if outlined(dir.opposite()) { 2 } else { 3 };
         let cavity_y = 2;
         let cavity_w = 16 - cavity_x;
         let cavity_h = 12;
@@ -447,6 +458,50 @@ fn draw_turret(
         frame.cavity_h,
         hue.tint_hazard_gray(30),
     );
+
+    // The backmost row of the drawn turret body uses the dark wall outline.
+    // It sits at the cavity edge, inside the margin, so it never paints over
+    // the surrounding masonry or the two-step outline when the back faces air.
+    facing.rect(
+        frame.cavity_x,
+        frame.cavity_y,
+        1,
+        frame.cavity_h,
+        hue.tint_wall_outline_inner(),
+    );
+
+    // Each side facing a solid block gets its own dark outline, since the
+    // two-step wall border is only drawn next to open floor. Air and Puffer
+    // neighbours are skipped so this never paints over an existing outline.
+    // At the front end, where the dark line meets an air-facing edge, the
+    // outermost pixel stays light so the outer outline runs unbroken.
+    let (fx, fy) = turret.dir.delta();
+    let front_open = is_open(grid, (cell.0 + fx, cell.1 + fy));
+    let (top_side, bottom_side) = local_sides(turret.dir);
+    for (side, y) in [
+        (top_side, frame.cavity_y),
+        (bottom_side, frame.cavity_y + frame.cavity_h - 1),
+    ] {
+        let (dx, dy) = side.delta();
+        if is_solid(grid, (cell.0 + dx, cell.1 + dy)) {
+            facing.rect(
+                frame.cavity_x,
+                y,
+                frame.cavity_w,
+                1,
+                hue.tint_wall_outline_inner(),
+            );
+            if front_open {
+                facing.rect(
+                    frame.cavity_x + frame.cavity_w - 1,
+                    y,
+                    1,
+                    1,
+                    hue.tint_wall_outline(),
+                );
+            }
+        }
+    }
 
     let extra = 1;
     let rows = chomp_fang_rows(charge, turret.since, extra);
@@ -539,6 +594,39 @@ mod tests {
         Grid::filled(20, 1, CellType::Air, Vec2::new(0.0, 0.0))
     }
 
+    #[derive(Default)]
+    struct RectRecorder {
+        rects: Vec<(f32, f32, f32, f32, Color)>,
+    }
+
+    impl Renderer for RectRecorder {
+        fn clear(&mut self, _color: Color) {}
+
+        fn rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: Color) {
+            self.rects.push((x, y, width, height, color));
+        }
+
+        fn text(&mut self, _text: &str, _x: f32, _y: f32, _size: i32, _color: Color) {}
+
+        fn measure_text(&self, _text: &str, _size: i32) -> i32 {
+            0
+        }
+
+        fn world(
+            &mut self,
+            _camera: crate::render::Camera,
+            draw: &mut dyn FnMut(&mut dyn Renderer),
+        ) {
+            draw(self);
+        }
+    }
+
+    fn color_at(rects: &[(f32, f32, f32, f32, Color)], x: f32, y: f32) -> Option<Color> {
+        rects.iter().rev().find_map(|(rx, ry, rw, rh, color)| {
+            (x >= *rx && x < *rx + *rw && y >= *ry && y < *ry + *rh).then_some(*color)
+        })
+    }
+
     #[test]
     fn turret_rotation_turns_the_right_facing_silhouette() {
         // One fang texel, three quarters clockwise from the right-facing pose.
@@ -599,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn turret_outline_joins_air_neighbours_and_stays_inside_solid_edges() {
+    fn turret_outline_joins_air_and_solid_neighbours() {
         // AIR | AIR | AIR
         // AIR | SHOOTER | WALL
         // WALL| WALL | WALL
@@ -611,8 +699,8 @@ mod tests {
 
         let frame = TurretFrame::around(&grid, (1, 1), Direction::Up);
 
-        // The cavity is centered in the tile and leaves 2 texels on air-facing sides
-        // so draw_wall_borders draws the full continuous wall double outline.
+        // The back neighbour below is solid, but it gets the same two-texel
+        // margin as an air neighbour so the dark back row fits.
         let (x, y, w, h) = rotate_turret_rect(
             Direction::Up,
             frame.cavity_x,
@@ -625,7 +713,92 @@ mod tests {
         assert_eq!(w, 12);
         // Front is open to fire along the corridor (y=0).
         assert_eq!(y, 0);
-        assert_eq!(h, 13);
+        assert_eq!(h, 14);
+    }
+
+    #[test]
+    fn turret_back_row_is_dark_beside_a_solid_block() {
+        let grid = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
+        let darts = Darts::new(HashMap::from([((1, 1), Direction::Right)]));
+        let hue = Hue::from_degrees(179.0);
+        let mut recorder = RectRecorder::default();
+        darts.draw(&mut recorder, &grid, hue, INITIAL_SINCE);
+
+        let left = CELL_SIZE;
+        let texel = |n: f32| left + (n + 0.5) * TILE_SCALE;
+        // The back neighbour is solid, so the cavity starts at texel 2. Its
+        // first row is the dark wall outline; the next row is the gray cavity.
+        assert_eq!(
+            color_at(&recorder.rects, texel(2.0), texel(8.0)),
+            Some(hue.tint_wall_outline_inner())
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(3.0), texel(8.0)),
+            Some(hue.tint_hazard_gray(30))
+        );
+        // Nothing is drawn over the surrounding wall margin (texels 0 and 1).
+        assert_eq!(color_at(&recorder.rects, texel(0.0), texel(8.0)), None);
+        assert_eq!(color_at(&recorder.rects, texel(1.0), texel(8.0)), None);
+    }
+
+    #[test]
+    fn turret_side_outline_is_dark_beside_solid_neighbours_only() {
+        let hue = Hue::from_degrees(179.0);
+        let left = CELL_SIZE;
+        let texel = |n: f32| left + (n + 0.5) * TILE_SCALE;
+
+        // All-solid neighbourhood: both side edges of the cavity get the dark
+        // outline, independently of each other.
+        let solid = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
+        let darts = Darts::new(HashMap::from([((1, 1), Direction::Right)]));
+        let mut recorder = RectRecorder::default();
+        darts.draw(&mut recorder, &solid, hue, INITIAL_SINCE);
+        assert_eq!(
+            color_at(&recorder.rects, texel(7.0), texel(2.0)),
+            Some(hue.tint_wall_outline_inner())
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(7.0), texel(13.0)),
+            Some(hue.tint_wall_outline_inner())
+        );
+
+        // With air in front, the frontmost pixel of each dark side line stays
+        // light so the outer outline continues across the corner.
+        let mut front_air = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
+        front_air.set(2, 1, CellType::Air);
+        let darts = Darts::new(HashMap::from([((1, 1), Direction::Right)]));
+        let mut recorder = RectRecorder::default();
+        darts.draw(&mut recorder, &front_air, hue, INITIAL_SINCE);
+        assert_eq!(
+            color_at(&recorder.rects, texel(15.0), texel(2.0)),
+            Some(hue.tint_wall_outline())
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(15.0), texel(13.0)),
+            Some(hue.tint_wall_outline())
+        );
+        // The rest of the same line stays dark.
+        assert_eq!(
+            color_at(&recorder.rects, texel(14.0), texel(2.0)),
+            Some(hue.tint_wall_outline_inner())
+        );
+
+        // Open floor on both sides: grid.rs owns the outline, so the turret
+        // leaves its cavity edges gray.
+        let mut open = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
+        open.set(1, 0, CellType::Air);
+        open.set(1, 2, CellType::Air);
+        let darts = Darts::new(HashMap::from([((1, 1), Direction::Right)]));
+        let mut recorder = RectRecorder::default();
+        darts.draw(&mut recorder, &open, hue, INITIAL_SINCE);
+        assert_eq!(
+            color_at(&recorder.rects, texel(7.0), texel(2.0)),
+            Some(hue.tint_hazard_gray(30))
+        );
+        assert_eq!(
+            color_at(&recorder.rects, texel(7.0), texel(13.0)),
+            Some(hue.tint_hazard_gray(30))
+        );
     }
 
     #[test]

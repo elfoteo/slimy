@@ -57,11 +57,6 @@ pub struct Palette {
     pub burst_mid: Gray,
     pub burst_dark: Gray,
 
-    pub grate_light: Gray,
-    pub grate_shadow: Gray,
-    /// Grate frames keep their original plain-tinted white edge; they are not
-    /// part of the wall/hazard outline ramp.
-    pub grate_frame: Gray,
     pub spike_body: Gray,
     pub spike_highlight: Gray,
     pub spike_slot: Gray,
@@ -112,9 +107,6 @@ pub const PALETTE: Palette = Palette {
     burst_mid: 190,
     burst_dark: 125,
 
-    grate_light: 240,
-    grate_shadow: 150,
-    grate_frame: 255,
     spike_body: 135,
     spike_highlight: 255,
     spike_slot: 45,

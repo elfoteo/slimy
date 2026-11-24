@@ -149,6 +149,8 @@ pub enum CellType {
     Puffer,
     /// A solid dart turret. It fires along one fixed axis on a timer.
     Dart,
+    /// A locked door. Solid until the player opens it with a key.
+    Door,
 }
 
 /// Logical resolution tile art is authored at. Every tile renderer draws in a
@@ -339,6 +341,10 @@ pub struct PufferTile;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DartTile;
 
+/// Locked door tile. Solid until opened by a key, then it becomes air.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DoorTile;
+
 impl AirTile {
     pub fn draw(d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
         ctx.fill(
@@ -425,6 +431,28 @@ impl DartTile {
     }
 }
 
+impl DoorTile {
+    pub fn draw(d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
+        // Doors sit in wall masonry: draw wall base, then a tinted door panel.
+        WallTile::draw(d, ctx);
+
+        let size = TILE_TEXTURE_SIZE;
+        let frame = hue.tint_wall_outline();
+        let inner = hue.tint_wall_outline_inner();
+        let panel = hue.tint(PALETTE.gem_shadow);
+        let panel_light = hue.tint(PALETTE.gem_light);
+
+        // Inset panel.
+        ctx.fill(d, 2.0, 1.0, size - 4.0, size - 2.0, frame);
+        ctx.fill(d, 3.0, 2.0, size - 6.0, size - 4.0, inner);
+        ctx.fill(d, 4.0, 3.0, size - 8.0, size - 6.0, panel);
+        // Keyhole/light accent.
+        ctx.fill(d, 7.0, 6.0, 2.0, 1.0, panel_light);
+        ctx.fill(d, 7.0, 7.0, 2.0, 3.0, panel_light);
+        ctx.fill(d, 6.0, 9.0, 4.0, 1.0, panel_light);
+    }
+}
+
 impl CellType {
     /// Draws this cell's tile using a read-only view of its neighbours.
     pub fn draw(self, d: &mut dyn Renderer, ctx: &TileContext, hue: Hue) {
@@ -434,10 +462,14 @@ impl CellType {
             CellType::Spike => SpikeTile::draw(d, ctx, hue),
             CellType::Puffer => PufferTile::draw(d, ctx, hue),
             CellType::Dart => DartTile::draw(d, ctx),
+            CellType::Door => DoorTile::draw(d, ctx, hue),
         }
 
-        // Solid hazard blocks use the same air-facing outline as walls.
-        if matches!(self, CellType::Wall | CellType::Spike | CellType::Dart) {
+        // Solid blocks use the same air-facing outline as walls.
+        if matches!(
+            self,
+            CellType::Wall | CellType::Spike | CellType::Dart | CellType::Door
+        ) {
             draw_wall_borders(d, ctx, hue);
         }
     }
@@ -562,6 +594,7 @@ impl Cell {
 }
 
 /// The level: a fixed-size grid of cells with a pixel-space origin.
+#[derive(Clone)]
 pub struct Grid {
     width: usize,
     height: usize,
@@ -646,6 +679,24 @@ impl Grid {
             .is_some_and(|cell| matches!(cell.kind, CellType::Air | CellType::Puffer))
     }
 
+    /// Directions from `(x, y)` to adjacent solid cells the jelly can stick to.
+    ///
+    /// Floors come first so an ordinary corridor keeps the familiar resting
+    /// pose; out-of-bounds edges are skipped instead of acting as surfaces.
+    pub fn solid_neighbors(&self, x: i32, y: i32) -> impl Iterator<Item = Direction> + '_ {
+        [
+            Direction::Down,
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+        ]
+        .into_iter()
+        .filter(move |&dir| {
+            let (dx, dy) = dir.delta();
+            self.in_bounds(x + dx, y + dy) && !self.is_walkable(x + dx, y + dy)
+        })
+    }
+
     /// Number of orthogonally adjacent walkable cells around `(x, y)`.
     pub fn walkable_neighbor_count(&self, x: i32, y: i32) -> usize {
         let mut count = 0;
@@ -671,10 +722,16 @@ impl Grid {
         cells
     }
 
-    /// Shortest-path distance from `start` to every walkable cell it can reach.
+    /// Shortest-path distance from `start` through walkable cells and doors.
+    /// Doors are treated as traversable for reachability/placement analysis.
     pub fn distances_from(&self, start: (i32, i32)) -> HashMap<(i32, i32), u32> {
         let mut distances = HashMap::new();
-        if !self.is_walkable(start.0, start.1) {
+        let passable = |x, y| {
+            self.cell(x, y).is_some_and(|c| {
+                matches!(c.kind, CellType::Air | CellType::Puffer | CellType::Door)
+            })
+        };
+        if !passable(start.0, start.1) {
             return distances;
         }
 
@@ -685,7 +742,7 @@ impl Grid {
             let distance = distances[&cell];
             for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
                 let next = (cell.0 + dx, cell.1 + dy);
-                if self.is_walkable(next.0, next.1) && !distances.contains_key(&next) {
+                if passable(next.0, next.1) && !distances.contains_key(&next) {
                     distances.insert(next, distance + 1);
                     queue.push_back(next);
                 }
@@ -715,7 +772,7 @@ impl Grid {
 
     /// The last walkable cell reached by sliding from `from` in `dir`.
     ///
-    /// The player stops just before the first wall (or the grid edge).
+    /// The player stops just before the first blocking cell (or the grid edge).
     pub fn slide_target(&self, from: (i32, i32), dir: Direction) -> (i32, i32) {
         let (dx, dy) = dir.delta();
         let mut current = from;
@@ -808,6 +865,20 @@ mod tests {
         // "slide until a wall", which is exactly why generation must avoid
         // one-way traps.
         assert_eq!(grid.slide_target((5, 1), Direction::Left), (1, 1));
+    }
+
+    #[test]
+    fn solid_neighbors_skip_air_and_out_of_bounds_edges() {
+        let mut grid = Grid::filled(3, 3, CellType::Air, Vec2::new(0.0, 0.0));
+        grid.set(1, 2, CellType::Wall);
+        grid.set(2, 1, CellType::Door);
+
+        assert_eq!(
+            grid.solid_neighbors(1, 1).collect::<Vec<_>>(),
+            vec![Direction::Down, Direction::Right]
+        );
+        // The map edge is not a surface the jelly can grab.
+        assert_eq!(grid.solid_neighbors(0, 0).count(), 0);
     }
 
     #[test]

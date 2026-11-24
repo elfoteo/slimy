@@ -12,45 +12,34 @@ use crate::grid::{CellType, Direction, Grid};
 use crate::level::Level;
 use crate::render::Vec2;
 
-pub const COUNT: usize = 6;
-
-#[cfg(target_os = "android")]
-const COINS_HINT: &str = "SLIDE INTO COINS. DRAG";
-#[cfg(not(target_os = "android"))]
-const COINS_HINT: &str = "SLIDE INTO COINS. WASD";
+pub const COUNT: usize = 7;
 
 pub struct TutorialLevel {
     pub title: &'static str,
-    pub hint: &'static str,
     map: &'static [&'static str],
 }
 
 pub const LEVELS: [TutorialLevel; COUNT] = [
     TutorialLevel {
         title: "Coins",
-        hint: COINS_HINT,
         map: &["#######", "#.....#", "#@...o#", "#.....#", "#######"],
     },
     TutorialLevel {
         title: "Loops",
-        hint: "YOU SLIDE UNTIL A WALL STOPS YOU. FOLLOW THE LOOP TO EACH COIN.",
         map: &[
             "########", "#o....o#", "#.####.#", "#......#", "###@####", "########",
         ],
     },
     TutorialLevel {
         title: "Spikes",
-        hint: "DON'T STAY ON THE SPIKE FOR TOO LONG.",
         map: &["########", "#@..#o.#", "#...##.#", "#......s", "########"],
     },
     TutorialLevel {
         title: "Grates",
-        hint: "NEVER SLIDE INTO A WALL WITH A GRATE FACE.",
         map: &["########", "#.o.o.o<", "#@####o#", "#.o.o.o#", "########"],
     },
     TutorialLevel {
         title: "Puffer",
-        hint: "PUFFERS EXPAND INTO A 3x3 AREA. GO AROUND.",
         map: &[
             "##########",
             "####...###",
@@ -62,13 +51,22 @@ pub const LEVELS: [TutorialLevel; COUNT] = [
     },
     TutorialLevel {
         title: "Darts",
-        hint: "TURRETS FIRE ALONG OPEN LANES. CROSS WHEN CLEAR.",
         map: &[
             "##########",
             "R........#",
             "#...#....#",
             "#...#...o#",
             "#@..#....#",
+            "##########",
+        ],
+    },
+    TutorialLevel {
+        title: "Keys & Doors",
+        map: &[
+            "##########",
+            "####....k#",
+            "#@...#####",
+            "####..d.o#",
             "##########",
         ],
     },
@@ -91,6 +89,7 @@ pub fn build(index: usize) -> Level {
 
     let mut spawn = None;
     let mut coins = Vec::new();
+    let mut keys = Vec::new();
     let mut grates = HashMap::new();
     let mut darts = HashMap::new();
 
@@ -107,6 +106,11 @@ pub fn build(index: usize) -> Level {
                     grid.set(cell.0, cell.1, CellType::Air);
                     coins.push(cell);
                 }
+                'k' => {
+                    grid.set(cell.0, cell.1, CellType::Air);
+                    keys.push(cell);
+                }
+                'd' => grid.set(cell.0, cell.1, CellType::Door),
                 's' => grid.set(cell.0, cell.1, CellType::Spike),
                 'p' => grid.set(cell.0, cell.1, CellType::Puffer),
                 '<' | '>' | '^' | 'v' => {
@@ -138,6 +142,7 @@ pub fn build(index: usize) -> Level {
     Level::from_parts(
         grid,
         coins,
+        keys,
         grates,
         darts,
         spawn.expect(tutorial.title),
@@ -151,19 +156,87 @@ mod tests {
     use std::collections::{HashSet, VecDeque};
 
     /// Every cell the player can touch by sliding, including cells crossed
-    /// mid-slide. Coins are collected along the whole path, not just at stops.
+    /// mid-slide. Coins/keys are collected along the path; doors open when a key
+    /// was collected and the player slides into them.
     fn slide_reachable(level: &Level) -> HashSet<(i32, i32)> {
-        let mut touched = HashSet::from([level.spawn]);
-        let mut stops = HashSet::from([level.spawn]);
-        let mut queue = VecDeque::from([level.spawn]);
+        let mut grid = {
+            let mut g = Grid::filled(
+                level.grid.width(),
+                level.grid.height(),
+                CellType::Wall,
+                Vec2::new(0.0, 0.0),
+            );
+            for y in 0..level.grid.height() as i32 {
+                for x in 0..level.grid.width() as i32 {
+                    let kind = level
+                        .grid
+                        .cell(x, y)
+                        .map(|c| c.kind)
+                        .unwrap_or(CellType::Wall);
+                    g.set(x, y, kind);
+                }
+            }
+            g
+        };
+        let mut keys: HashSet<_> = level.keys.cells().collect();
+        let mut coins: HashSet<_> = level.coins.cells().collect();
+        let mut held = 0usize;
 
+        for _ in 0..32 {
+            let mut touched = HashSet::from([level.spawn]);
+            let mut stops = HashSet::from([level.spawn]);
+            let mut queue = VecDeque::from([level.spawn]);
+            let mut opened_any = false;
+
+            while let Some(cell) = queue.pop_front() {
+                for dir in Direction::ALL {
+                    let (dx, dy) = dir.delta();
+                    let mut current = cell;
+                    loop {
+                        let next = (current.0 + dx, current.1 + dy);
+                        match grid.cell(next.0, next.1).map(|c| c.kind) {
+                            Some(CellType::Air) | Some(CellType::Puffer) => {
+                                current = next;
+                                touched.insert(current);
+                                if keys.remove(&current) {
+                                    held += 1;
+                                }
+                                coins.remove(&current);
+                            }
+                            Some(CellType::Door) if held > 0 => {
+                                grid.set(next.0, next.1, CellType::Air);
+                                held -= 1;
+                                opened_any = true;
+                                current = next;
+                                touched.insert(current);
+                            }
+                            _ => break,
+                        }
+                    }
+                    if stops.insert(current) {
+                        queue.push_back(current);
+                    }
+                }
+            }
+
+            if !opened_any || coins.is_empty() {
+                return touched;
+            }
+        }
+        slide_reachable_simple(&grid, level.spawn)
+    }
+
+    fn slide_reachable_simple(grid: &Grid, spawn: (i32, i32)) -> HashSet<(i32, i32)> {
+        let mut touched = HashSet::from([spawn]);
+        let mut stops = HashSet::from([spawn]);
+        let mut queue = VecDeque::from([spawn]);
         while let Some(cell) = queue.pop_front() {
             for dir in Direction::ALL {
                 let (dx, dy) = dir.delta();
                 let mut current = cell;
                 loop {
                     let next = (current.0 + dx, current.1 + dy);
-                    if !level.grid.is_walkable(next.0, next.1) {
+                    if !grid.is_walkable(next.0, next.1) {
                         break;
                     }
                     current = next;
@@ -178,17 +251,25 @@ mod tests {
     }
 
     #[test]
-    fn lessons_are_exactly_the_requested_six() {
+    fn lessons_are_exactly_the_requested_seven() {
         let titles: Vec<_> = LEVELS.iter().map(|lesson| lesson.title).collect();
         assert_eq!(
             titles,
-            ["Coins", "Loops", "Spikes", "Grates", "Puffer", "Darts"]
+            [
+                "Coins",
+                "Loops",
+                "Spikes",
+                "Grates",
+                "Puffer",
+                "Darts",
+                "Keys & Doors"
+            ]
         );
     }
 
     #[test]
     fn every_lesson_has_a_rectangular_map_and_a_spawn() {
-        assert_eq!(COUNT, 6);
+        assert_eq!(COUNT, 7);
         for lesson in &LEVELS {
             let width = lesson.map[0].len();
             assert!(width > 0, "{}", lesson.title);
@@ -211,8 +292,8 @@ mod tests {
     }
 
     #[test]
-    fn every_lesson_has_its_named_hazard() {
-        let features = ['o', 'o', 's', '<', 'p', 'R'];
+    fn every_lesson_has_its_named_feature() {
+        let features = ['o', 'o', 's', '<', 'p', 'R', 'd'];
         for (lesson, feature) in LEVELS.iter().zip(features) {
             assert!(
                 lesson.map.iter().any(|row| row.contains(feature)),

@@ -4,6 +4,7 @@ mod darts;
 mod effects;
 mod grates;
 mod grid;
+mod keys;
 mod level;
 mod menu;
 mod palette;
@@ -19,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use camera::FollowCamera;
 use coins::{HUD_COIN_SCALE, HUD_COIN_TEXELS};
 use grid::{CELL_SIZE, Direction, TILE_SCALE, WALL_COLOR};
+use keys::Keys;
 use level::Level;
 use menu::Choice;
 use palette::{Hue, PALETTE};
@@ -66,6 +68,7 @@ struct SavedGame {
     death_timer: f32,
     clear_timer: f32,
     dead: bool,
+    paused: bool,
     game_time: f32,
     level: Level,
     player: Player,
@@ -80,28 +83,35 @@ struct HudLayout {
     texel: f32,
     score_font: i32,
     info_font: i32,
+    #[cfg(debug_assertions)]
     seed_font: i32,
     margin: i32,
     gap: i32,
     coin_width: i32,
     coin_y: i32,
+    key_y: i32,
     score_y: i32,
     info_y: i32,
+    #[cfg(debug_assertions)]
     seed_offset: i32,
     panel_height: i32,
     panel_min_width: i32,
 }
 
-/// Measured once per frame so the HUD strip can grow tall enough for the lesson
-/// text without turning it into a centred popup. Landscape hints sit beside the
-/// title; portrait hints wrap across the full width below the HUD rows.
-struct TutorialHudLayout {
-    x: i32,
-    y: i32,
-    body_font: i32,
-    line_height: i32,
-    lines: Vec<String>,
-    height: i32,
+/// Horizontal slots in the full-width HUD. Score and the coin counter share
+/// the upper row, the level label occupies the lower left, and held keys sit in
+/// the lower row centred under the coin counter in every mode.
+#[derive(Clone, Copy, Debug)]
+struct HudContentLayout {
+    coin_x: i32,
+    count_x: i32,
+    coin_center: i32,
+}
+
+impl HudContentLayout {
+    fn keys_x(&self, held: usize, scale: f32) -> i32 {
+        self.coin_center - Keys::hud_row_width(held, scale) / 2
+    }
 }
 
 impl HudLayout {
@@ -114,18 +124,153 @@ impl HudLayout {
             texel: HUD_COIN_SCALE * ratio,
             score_font: scaled(HUD_SCORE_FONT),
             info_font: scaled(HUD_INFO_FONT),
+            #[cfg(debug_assertions)]
             seed_font: scaled(HUD_SEED_FONT),
             margin: scaled(HUD_MARGIN),
             gap: scaled(HUD_GAP),
             coin_width: (HUD_COIN_TEXELS as f32 * upscale as f32).round() as i32,
             coin_y: scaled(HUD_COIN_Y),
+            key_y: scaled(HUD_KEY_Y),
             score_y: scaled(HUD_SCORE_Y),
             info_y: scaled(HUD_INFO_Y),
+            #[cfg(debug_assertions)]
             seed_offset: scaled(HUD_SEED_OFFSET),
             panel_height: scaled(HUD_PANEL_HEIGHT),
             panel_min_width: scaled(HUD_PANEL_MIN_WIDTH),
         }
     }
+}
+
+/// Top-right button inside the full-width HUD strip.
+fn pause_toggle(hud: &HudLayout, screen: Vec2) -> HudButton {
+    let size = (16.0 * hud.texel).round().max(16.0) as i32;
+    HudButton {
+        x: screen.x as i32 - hud.margin - size,
+        y: (hud.panel_height - size) / 2,
+        w: size,
+        h: size,
+        action: HudAction::Pause,
+    }
+}
+
+/// Places the upper-row coin widget and derives the centred lower-row key
+/// anchor from it. The whole widget is centred by its full width, not by the
+/// gem's blit origin.
+fn hud_content_layout(
+    d: &dyn Renderer,
+    hud: &HudLayout,
+    screen: Vec2,
+    primary_text: &str,
+    level_text: &str,
+    count_text: &str,
+) -> HudContentLayout {
+    let toggle = pause_toggle(hud, screen);
+    let left_width = (d
+        .measure_text(primary_text, hud.score_font)
+        .max(d.measure_text(level_text, hud.info_font))
+        + 2 * hud.margin)
+        .max(hud.panel_min_width);
+
+    let free_start = left_width + hud.margin;
+    let free_end = toggle.x - hud.margin;
+    let count_width = d.measure_text(count_text, hud.score_font);
+    let coin_group_width = hud.coin_width + hud.gap + count_width;
+    let rightmost = (free_end - coin_group_width).max(free_start);
+    let coin_x = ((screen.x as i32 - coin_group_width) / 2).clamp(free_start, rightmost);
+    let count_x = coin_x + hud.coin_width + hud.gap;
+
+    HudContentLayout {
+        coin_x,
+        count_x,
+        coin_center: coin_x + coin_group_width / 2,
+    }
+}
+
+fn pause_layout(hud: &HudLayout, screen: Vec2) -> PauseLayout {
+    let panel_w = ((120.0 * hud.texel).round() as i32)
+        .min(screen.x as i32 - 2 * hud.margin)
+        .max(2 * hud.margin + 1);
+    let panel_h = ((88.0 * hud.texel).round() as i32)
+        .min(screen.y as i32 - 2 * hud.margin)
+        .max(2 * hud.margin + 1);
+    let panel_x = (screen.x as i32 - panel_w) / 2;
+    let panel_y = (screen.y as i32 - panel_h) / 2;
+
+    let bw = panel_w - 2 * hud.margin;
+    let bh = (16.0 * hud.texel).round().max(hud.score_font as f32) as i32;
+    let resume_y = panel_y + hud.margin + hud.score_font + hud.gap;
+    let lower_y = panel_y + panel_h - hud.margin - 2 * bh - hud.gap;
+    let button = |y: i32, action| HudButton {
+        x: panel_x + hud.margin,
+        y,
+        w: bw,
+        h: bh,
+        action,
+    };
+
+    PauseLayout {
+        panel_x,
+        panel_y,
+        panel_w,
+        panel_h,
+        buttons: [
+            button(resume_y, HudAction::Resume),
+            button(lower_y, HudAction::Next),
+            button(lower_y + bh + hud.gap, HudAction::Menu),
+        ],
+    }
+}
+
+fn hud_action_at(hud: &HudLayout, screen: Vec2, point: Vec2, paused: bool) -> Option<HudAction> {
+    if paused {
+        pause_layout(hud, screen)
+            .buttons
+            .iter()
+            .find(|button| button.contains(point))
+            .map(|button| button.action)
+    } else if pause_toggle(hud, screen).contains(point) {
+        Some(HudAction::Pause)
+    } else {
+        None
+    }
+}
+
+/// Action attached to a pause-screen button. The top-right HUD button toggles
+/// the overlay; the overlay offers the two ways out of a level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudAction {
+    Pause,
+    Resume,
+    Next,
+    Menu,
+}
+
+#[derive(Clone, Copy)]
+struct HudButton {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    action: HudAction,
+}
+
+impl HudButton {
+    fn contains(&self, point: Vec2) -> bool {
+        let x = point.x;
+        let y = point.y;
+        x >= self.x as f32
+            && x < (self.x + self.w) as f32
+            && y >= self.y as f32
+            && y < (self.y + self.h) as f32
+    }
+}
+
+struct PauseLayout {
+    panel_x: i32,
+    panel_y: i32,
+    panel_w: i32,
+    panel_h: i32,
+    buttons: [HudButton; 3],
 }
 
 /// How long the fatal hit stays fully visible before the screen starts to
@@ -155,25 +300,30 @@ const RETRY_TEXT: &str = "Tap to retry";
 #[cfg(not(target_os = "android"))]
 const RETRY_TEXT: &str = "Press any key to retry";
 
-#[cfg(target_os = "android")]
+#[cfg(all(debug_assertions, target_os = "android"))]
 const MENU_TEXT: &str = "TAP TOP-LEFT: MENU";
-#[cfg(not(target_os = "android"))]
+#[cfg(all(debug_assertions, not(target_os = "android")))]
 const MENU_TEXT: &str = "ESC: MENU";
 
 /// Default-font sizes for the three HUD labels.
 const HUD_SCORE_FONT: i32 = 20;
 const HUD_INFO_FONT: i32 = 14;
+#[cfg(debug_assertions)]
 const HUD_SEED_FONT: i32 = 12;
-/// Height of the HUD panel at the smallest 2x viewport, in real pixels.
-const HUD_PANEL_HEIGHT: i32 = 54;
+/// Height of the HUD panel at the smallest 2x viewport, in real pixels. Level
+/// generation uses this to allow for the world hidden behind the full-width bar.
+pub(crate) const HUD_PANEL_HEIGHT: i32 = 54;
 /// Remaining HUD layout values, all specified for the smallest 2x viewport.
 const HUD_MARGIN: i32 = 10;
 const HUD_GAP: i32 = 4;
-const HUD_COIN_Y: i32 = 26;
+const HUD_COIN_Y: i32 = 6;
+const HUD_KEY_Y: i32 = 26;
 const HUD_SCORE_Y: i32 = 6;
 const HUD_INFO_Y: i32 = 29;
+#[cfg(debug_assertions)]
 const HUD_SEED_OFFSET: i32 = 20;
 const HUD_PANEL_MIN_WIDTH: i32 = 150;
+const HUD_PANEL_ALPHA: u8 = 255;
 
 /// Entry point shared by the desktop binary and the Android native library.
 pub fn run() {
@@ -226,6 +376,7 @@ pub fn run() {
         mut death_timer,
         mut clear_timer,
         mut dead,
+        mut paused,
         mut game_time,
         world,
     ) = match saved {
@@ -238,6 +389,7 @@ pub fn run() {
             state.death_timer,
             state.clear_timer,
             state.dead,
+            state.paused,
             state.game_time,
             Some((state.level, state.player, state.camera)),
         ),
@@ -250,12 +402,16 @@ pub fn run() {
             0.0,
             0.0,
             false,
+            false,
             0.0,
             None,
         ),
     };
     let (mut level, mut player, mut camera) =
         world.unwrap_or_else(|| start_level(run_seed, level_number));
+    if mode == Screen::Menu {
+        paused = false;
+    }
     let mut menu_time = 0.0;
     #[cfg(target_os = "android")]
     let mut touch = TouchInput::default();
@@ -280,15 +436,25 @@ pub fn run() {
         #[cfg(target_os = "android")]
         touch.update(&rl, screen);
 
-        let ui_texel = HUD_COIN_SCALE * upscale as f32 / MIN_UPSCALE as f32;
+        let hud = HudLayout::new(upscale);
+        let ui_texel = hud.texel;
         let mut menu_choice = None;
         let mut back_to_menu = false;
-        let (mut reroll, mut retry) = (false, false);
-        // Only the mouse path updates the menu hover state; touch never does.
+        let mut pause_action = None;
+        let mut retry = false;
+        #[cfg(debug_assertions)]
+        let mut reroll = false;
+        #[cfg(not(debug_assertions))]
+        let reroll = false;
+        // Only the mouse path updates hover state; touch never does.
         #[cfg(target_os = "android")]
         let hover = None;
         #[cfg(not(target_os = "android"))]
         let mut hover = None;
+        #[cfg(target_os = "android")]
+        let pause_hover = None;
+        #[cfg(not(target_os = "android"))]
+        let mut pause_hover = None;
 
         #[cfg(target_os = "android")]
         {
@@ -297,9 +463,11 @@ pub fn run() {
                     menu_choice = menu::hit_test(screen, ui_texel, point);
                 }
             } else {
-                reroll = mode == Screen::Game && touch.reroll;
-                back_to_menu = touch.menu_tap;
-                retry = touch.tapped && !back_to_menu;
+                pause_action = touch
+                    .tap_pos
+                    .and_then(|point| hud_action_at(&hud, screen, point, paused));
+                back_to_menu = touch.menu_tap && pause_action.is_none();
+                retry = touch.tapped && !paused && pause_action.is_none() && !back_to_menu;
             }
         }
 
@@ -320,10 +488,28 @@ pub fn run() {
                     menu_choice = hover;
                 }
             } else {
-                reroll = mode == Screen::Game && rl.is_key_pressed(KeyboardKey::KEY_R);
+                let mouse = rl.get_mouse_position();
+                let point = Vec2::new(mouse.x, mouse.y);
+                pause_hover = hud_action_at(&hud, screen, point, paused);
+                let pause_key = rl.is_key_pressed(KeyboardKey::KEY_P);
+                if pause_key {
+                    pause_action = Some(if paused {
+                        HudAction::Resume
+                    } else {
+                        HudAction::Pause
+                    });
+                }
+                if rl.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_LEFT) {
+                    pause_action = hud_action_at(&hud, screen, point, paused);
+                }
+                #[cfg(debug_assertions)]
+                {
+                    reroll =
+                        !paused && mode == Screen::Game && rl.is_key_pressed(KeyboardKey::KEY_R);
+                }
                 back_to_menu = rl.is_key_pressed(KeyboardKey::KEY_ESCAPE)
                     || rl.is_key_pressed(KeyboardKey::KEY_M);
-                retry = rl.get_key_pressed().is_some() && !back_to_menu;
+                retry = !paused && !back_to_menu && !pause_key && rl.get_key_pressed().is_some();
             }
         }
 
@@ -337,6 +523,7 @@ pub fn run() {
                     death_timer = 0.0;
                     clear_timer = 0.0;
                     dead = false;
+                    paused = false;
                     (level, player, camera) = start_level(run_seed, level_number);
                     mode = Screen::Game;
                 }
@@ -346,8 +533,41 @@ pub fn run() {
                     death_timer = 0.0;
                     clear_timer = 0.0;
                     dead = false;
+                    paused = false;
                     (level, player, camera) = start_tutorial(0);
                     mode = Screen::Tutorial(0);
+                }
+            }
+        }
+
+        if let Some(action) = pause_action {
+            match action {
+                HudAction::Pause => paused = true,
+                HudAction::Resume => paused = false,
+                HudAction::Menu => {
+                    back_to_menu = true;
+                }
+                HudAction::Next => {
+                    paused = false;
+                    dead = false;
+                    death_timer = 0.0;
+                    clear_timer = 0.0;
+                    match mode {
+                        Screen::Tutorial(index) => {
+                            let next = index + 1;
+                            if next < tutorial::COUNT {
+                                mode = Screen::Tutorial(next);
+                                (level, player, camera) = start_tutorial(next);
+                            } else {
+                                mode = Screen::Menu;
+                            }
+                        }
+                        _ => {
+                            level_number += 1;
+                            level_start_score = score;
+                            (level, player, camera) = start_level(run_seed, level_number);
+                        }
+                    }
                 }
             }
         }
@@ -355,6 +575,7 @@ pub fn run() {
         if back_to_menu {
             mode = Screen::Menu;
             dead = false;
+            paused = false;
             death_timer = 0.0;
             clear_timer = 0.0;
         }
@@ -367,12 +588,13 @@ pub fn run() {
             death_timer = 0.0;
             clear_timer = 0.0;
             dead = false;
+            paused = false;
             (level, player, camera) = start_level(run_seed, level_number);
         }
 
         // The menu keeps the last world in memory for Android rotation, but
-        // nothing in it ticks while the title screen is up.
-        if mode != Screen::Menu {
+        // nothing in it ticks while the title screen is up or the game is paused.
+        if mode != Screen::Menu && !paused {
             // Death and level completion freeze the world clock. Death holds the
             // fatal frame briefly before fading; completion celebrates in place.
             // Particles always tick independently of that clock, so the death
@@ -390,6 +612,7 @@ pub fn run() {
                     death_timer = 0.0;
                     clear_timer = 0.0;
                     dead = false;
+                    paused = false;
                     match mode {
                         Screen::Tutorial(index) => {
                             (level, player, camera) = start_tutorial(index);
@@ -437,6 +660,7 @@ pub fn run() {
                     if level.coins.collect(cell) {
                         score += 1;
                     }
+                    level.keys.collect(cell);
                 }
 
                 // Update the camera before hazards so puffer visibility matches
@@ -448,9 +672,20 @@ pub fn run() {
                 let puffer_hit = level
                     .puffers
                     .update(dt, player.cell(), &level.grid, true, view);
-                let grate_hit = player
-                    .take_impact()
-                    .is_some_and(|(wall, dir)| level.grates.impact(wall, dir, &level.grid));
+                let impact = player.take_impact();
+                let mut door_opened = false;
+                if let Some((wall, dir)) = impact
+                    && level.keys.open_door(wall, &mut level.grid)
+                {
+                    door_opened = true;
+                    // The jelly was stuck to that door. Grab another nearby
+                    // surface instead of hanging against empty space.
+                    player.stick_to_nearby_surface(&level.grid, dir);
+                    // Player must move into the opened door on a new input.
+                }
+                let grate_hit = !door_opened
+                    && impact
+                        .is_some_and(|(wall, dir)| level.grates.impact(wall, dir, &level.grid));
                 let dart_hit =
                     level
                         .darts
@@ -483,15 +718,12 @@ pub fn run() {
         let score_text = format!("SCORE {score}");
         // Lessons have no score to show, so their title takes the top-left slot.
         let primary_text: &str = match mode {
-            Screen::Tutorial(index) => tutorial::get(index)
-                .map_or(score_text.as_str(), |lesson| lesson.title),
+            Screen::Tutorial(index) => {
+                tutorial::get(index).map_or(score_text.as_str(), |lesson| lesson.title)
+            }
             _ => &score_text,
         };
         let count_text = format!("{}/{}", level.coins.collected(), level.coins.total());
-        let seed_text = match mode {
-            Screen::Tutorial(_) => MENU_TEXT.to_string(),
-            _ => format!("SEED {:08X}  [R] REROLL", run_seed as u32),
-        };
         let clear_text = if matches!(mode, Screen::Tutorial(_)) {
             "LESSON CLEAR!"
         } else {
@@ -514,34 +746,16 @@ pub fn run() {
         } else {
             // Layout is measured in real window pixels because the text lives on
             // the real-size canvas. The HUD scales with the world upscale, so it
-            // keeps the same proportions on every screen size.
-            let hud = HudLayout::new(upscale);
-            let (coin_x, count_x, left_panel_width) = {
+            // keeps the same proportions on every screen size. The plate now
+            // spans the full width so the pause button has a fixed home at the
+            // top right, clear of the score, keys and coin counter.
+            let toggle = pause_toggle(&hud, screen);
+            let content = {
                 let ui = RaylibRenderer::new(&mut d);
-                let coin_x = hud.margin + ui.measure_text(&level_text, hud.info_font) + hud.margin;
-                let count_x = coin_x + hud.coin_width + hud.gap;
-                let panel_width = (ui
-                    .measure_text(primary_text, hud.score_font)
-                    .max(count_x + ui.measure_text(&count_text, hud.info_font))
-                    + 2 * hud.margin)
-                    .max(hud.panel_min_width);
-                (coin_x, count_x, panel_width)
+                hud_content_layout(&ui, &hud, screen, primary_text, &level_text, &count_text)
             };
-            let tutorial_hud = match mode {
-                Screen::Tutorial(index) => {
-                    let ui = RaylibRenderer::new(&mut d);
-                    tutorial_hud_layout(&ui, &hud, index, left_panel_width, screen)
-                }
-                _ => None,
-            };
-            let panel_width = if tutorial_hud.is_some() {
-                screen.x as i32
-            } else {
-                left_panel_width
-            };
-            let panel_height = tutorial_hud
-                .as_ref()
-                .map_or(hud.panel_height, |layout| layout.height);
+            let panel_width = screen.x as i32;
+            let panel_height = hud.panel_height;
 
             // Hue belongs to the current node of the level's slide graph. While
             // sliding, blend between the from/to node hues using slide progress so
@@ -571,6 +785,7 @@ pub fn run() {
                 game.world(cam, &mut |r| {
                     level.grid.draw(r, hue, view);
                     level.coins.draw(r, &level.grid, time, hue);
+                    level.keys.draw(r, &level.grid, time, hue);
                     if dead {
                         let squash = death_squash(death_timer);
                         if squash < 1.0 {
@@ -617,7 +832,10 @@ pub fn run() {
             // keep the same proportions from the tiny 2x viewport up to a large
             // phone display. The HUD is drawn after the wash to stay readable.
             let mut ui = RaylibRenderer::new(&mut d);
-            if dead {
+            if paused {
+                let layout = pause_layout(&hud, screen);
+                draw_pause_overlay(&mut ui, screen, &hud, &layout, mode, hue, pause_hover);
+            } else if dead {
                 let darken = death_darken(death_timer);
                 draw_death_overlay(&mut ui, screen, &hud, hue, darken, darken >= 1.0);
             } else if clear_timer > 0.0 {
@@ -633,7 +851,7 @@ pub fn run() {
             draw_hud_panel(&mut ui, panel_width, panel_height, hue, hud.texel);
             level
                 .coins
-                .draw_hud(&mut ui, coin_x, hud.coin_y, time, hue, hud.texel);
+                .draw_hud(&mut ui, content.coin_x, hud.coin_y, time, hue, hud.texel);
             ui.text(
                 primary_text,
                 hud.margin as f32,
@@ -650,21 +868,38 @@ pub fn run() {
             );
             ui.text(
                 &count_text,
-                count_x as f32,
-                hud.info_y as f32,
-                hud.info_font,
-                hue.tint(PALETTE.hud_info),
+                content.count_x as f32,
+                hud.score_y as f32,
+                hud.score_font,
+                hue.tint(PALETTE.hud_score),
             );
-            ui.text(
-                &seed_text,
-                hud.margin as f32,
-                (screen.y as i32 - hud.seed_offset) as f32,
-                hud.seed_font,
-                hue.tint(PALETTE.hud_seed),
-            );
-            if let Some(layout) = &tutorial_hud {
-                draw_tutorial_hud(&mut ui, layout);
+            if level.keys.held() > 0 {
+                let key_x = content.keys_x(level.keys.held(), hud.texel);
+                level
+                    .keys
+                    .draw_hud(&mut ui, key_x, hud.key_y, time, hue, hud.texel);
             }
+            #[cfg(debug_assertions)]
+            {
+                let seed_text = match mode {
+                    Screen::Tutorial(_) => MENU_TEXT.to_string(),
+                    _ => format!("SEED {:08X}  [R] REROLL", run_seed as u32),
+                };
+                ui.text(
+                    &seed_text,
+                    hud.margin as f32,
+                    (screen.y as i32 - hud.seed_offset) as f32,
+                    hud.seed_font,
+                    hue.tint(PALETTE.hud_seed),
+                );
+            }
+            draw_pause_toggle(
+                &mut ui,
+                toggle,
+                &hud,
+                hue,
+                pause_hover == Some(HudAction::Pause),
+            );
         }
     }
 
@@ -680,6 +915,7 @@ pub fn run() {
         death_timer,
         clear_timer,
         dead,
+        paused,
         game_time,
         level,
         player,
@@ -832,86 +1068,24 @@ fn draw_clear_overlay(
     );
 }
 
-/// Wraps a line of lesson text into the space left beside the score panel.
-fn wrap_text(d: &dyn Renderer, text: &str, font: i32, max_width: i32) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        let candidate = if line.is_empty() {
-            word.to_string()
-        } else {
-            format!("{line} {word}")
-        };
-        if !line.is_empty() && d.measure_text(&candidate, font) > max_width {
-            lines.push(std::mem::take(&mut line));
-            line = word.to_string();
-        } else {
-            line = candidate;
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-
-/// Measures the persistent lesson hint. Landscape uses the free width beside
-/// the title; portrait has too little room there, so the hint wraps across the
-/// whole screen below the title and coin rows. Either way the HUD plate grows
-/// only as tall as the wrapped hint needs.
-fn tutorial_hud_layout(
-    d: &dyn Renderer,
-    hud: &HudLayout,
-    index: usize,
-    left_width: i32,
-    screen: Vec2,
-) -> Option<TutorialHudLayout> {
-    let lesson = tutorial::get(index)?;
-    let body_font = hud.seed_font.max(11);
-    let line_height = body_font + 3;
-    let screen_width = screen.x as i32;
-
-    let (x, y, max_width) = if screen.y > screen.x {
-        (
-            hud.margin,
-            hud.panel_height + hud.margin / 2,
-            screen_width - 2 * hud.margin,
-        )
-    } else {
-        let x = left_width + hud.margin;
-        (x, hud.score_y, screen_width - x - hud.margin)
-    };
-    let max_width = max_width.max(1);
-    let lines = wrap_text(d, lesson.hint, body_font, max_width);
-    let height = (y + lines.len() as i32 * line_height + hud.margin).max(hud.panel_height);
-    Some(TutorialHudLayout {
-        x,
-        y,
-        body_font,
-        line_height,
-        lines,
-        height,
-    })
-}
-
-/// Draws the lesson hint into the HUD strip. The title lives in the score slot
-/// on the left; pure white keeps the hint readable on the black plate, and it
-/// never fades like the old popup.
-fn draw_tutorial_hud(d: &mut dyn Renderer, layout: &TutorialHudLayout) {
-    let ink = render::Color::new(255, 255, 255, 255);
-    let mut y = layout.y as f32;
-    for line in &layout.lines {
-        d.text(line, layout.x as f32, y, layout.body_font, ink);
-        y += layout.line_height as f32;
-    }
-}
-
-/// Opaque, pixel-art plate behind the top HUD row so level coins cannot be
-/// mistaken for the counter gem. In tutorials it spans the whole screen to hold
-/// the lesson hint beside its title. The bright frame and corner accents are
-/// tinted by the current hue while the plate itself is pure black.
+/// Pixel-art plate behind the top HUD row so level coins cannot be mistaken for
+/// the counter gem. It spans the full screen width; the bright frame and corner
+/// accents are tinted by the current hue while the near-black plate is just
+/// slightly translucent.
 fn draw_hud_panel(d: &mut dyn Renderer, width_px: i32, height_px: i32, hue: Hue, texel: f32) {
-    let black = hue.tint(PALETTE.background);
+    draw_panel_at(d, 0.0, 0.0, width_px, height_px, hue, texel);
+}
+
+fn draw_panel_at(
+    d: &mut dyn Renderer,
+    x_px: f32,
+    y_px: f32,
+    width_px: i32,
+    height_px: i32,
+    hue: Hue,
+    texel: f32,
+) {
+    let black = hue.tint_alpha(PALETTE.background, HUD_PANEL_ALPHA);
     let edge = hue.tint(PALETTE.hud_score);
     let shadow = hue.tint(PALETTE.hud_shadow);
 
@@ -924,29 +1098,53 @@ fn draw_hud_panel(d: &mut dyn Renderer, width_px: i32, height_px: i32, hue: Hue,
     let corner = (5.0 / texel).round().max(1.0) as i32;
     let px = |value: i32| value as f32 * texel;
 
-    d.rect(0.0, 0.0, px(width), px(height), black);
+    d.rect(x_px, y_px, px(width), px(height), black);
 
     // Outer frame, one border thick on every side.
-    d.rect(0.0, 0.0, px(width), px(border), edge);
-    d.rect(0.0, px(height - border), px(width), px(border), edge);
-    d.rect(0.0, 0.0, px(border), px(height), edge);
-    d.rect(px(width - border), 0.0, px(border), px(height), edge);
+    d.rect(x_px, y_px, px(width), px(border), edge);
+    d.rect(
+        x_px,
+        y_px + px(height - border),
+        px(width),
+        px(border),
+        edge,
+    );
+    d.rect(x_px, y_px, px(border), px(height), edge);
+    d.rect(
+        x_px + px(width - border),
+        y_px,
+        px(border),
+        px(height),
+        edge,
+    );
 
     // Inner frame sits just inside it, including the bottom and both sides.
     let inner_w = width - 2 * border;
     let inner_h = height - 2 * border;
-    d.rect(px(border), px(border), px(inner_w), px(inset), shadow);
     d.rect(
-        px(border),
-        px(height - border - inset),
+        x_px + px(border),
+        y_px + px(border),
         px(inner_w),
         px(inset),
         shadow,
     );
-    d.rect(px(border), px(border), px(inset), px(inner_h), shadow);
     d.rect(
-        px(width - border - inset),
-        px(border),
+        x_px + px(border),
+        y_px + px(height - border - inset),
+        px(inner_w),
+        px(inset),
+        shadow,
+    );
+    d.rect(
+        x_px + px(border),
+        y_px + px(border),
+        px(inset),
+        px(inner_h),
+        shadow,
+    );
+    d.rect(
+        x_px + px(width - border - inset),
+        y_px + px(border),
         px(inset),
         px(inner_h),
         shadow,
@@ -959,8 +1157,128 @@ fn draw_hud_panel(d: &mut dyn Renderer, width_px: i32, height_px: i32, hue: Hue,
         (0, height - corner),
         (width - corner, height - corner),
     ] {
-        d.rect(px(cx), px(cy), px(corner), px(corner), edge);
+        d.rect(x_px + px(cx), y_px + px(cy), px(corner), px(corner), edge);
     }
+}
+
+fn draw_pause_toggle(
+    d: &mut dyn Renderer,
+    button: HudButton,
+    hud: &HudLayout,
+    hue: Hue,
+    hover: bool,
+) {
+    let fill = hue.tint(if hover {
+        PALETTE.jelly[4]
+    } else {
+        PALETTE.jelly[2]
+    });
+    let shadow = hue.tint(PALETTE.hud_shadow);
+    let edge = render::Color::new(0, 0, 0, 255);
+    let x = button.x as f32;
+    let y = button.y as f32;
+    let w = button.w as f32;
+    let h = button.h as f32;
+    let offset = hud.texel.max(1.0);
+
+    d.rect(x + offset, y + offset, w, h, shadow);
+    d.rect(x, y, w, h, fill);
+    d.rect(x, y, w, hud.texel.min(2.0), edge);
+    d.rect(x, y + h - hud.texel.min(2.0), w, hud.texel.min(2.0), edge);
+
+    let bar_w = (hud.texel * 2.0).max(2.0);
+    let bar_h = h - hud.texel * 4.0;
+    let gap = hud.texel * 2.0;
+    let top = y + hud.texel * 2.0;
+    if bar_h > 0.0 {
+        d.rect(x + (w - gap) * 0.5 - bar_w, top, bar_w, bar_h, edge);
+        d.rect(x + (w + gap) * 0.5, top, bar_w, bar_h, edge);
+    }
+}
+
+fn draw_pause_overlay(
+    d: &mut dyn Renderer,
+    screen: Vec2,
+    hud: &HudLayout,
+    layout: &PauseLayout,
+    mode: Screen,
+    hue: Hue,
+    hover: Option<HudAction>,
+) {
+    d.rect(
+        0.0,
+        0.0,
+        screen.x,
+        screen.y,
+        render::Color::new(0, 0, 0, 190),
+    );
+    draw_panel_at(
+        d,
+        layout.panel_x as f32,
+        layout.panel_y as f32,
+        layout.panel_w,
+        layout.panel_h,
+        hue,
+        hud.texel,
+    );
+
+    let title = "PAUSED";
+    d.text(
+        title,
+        (screen.x - d.measure_text(title, hud.score_font) as f32) * 0.5,
+        (layout.panel_y + hud.margin) as f32,
+        hud.score_font,
+        hue.tint(PALETTE.hud_score),
+    );
+
+    for button in &layout.buttons {
+        let label = match button.action {
+            HudAction::Resume => "RESUME",
+            HudAction::Next => match mode {
+                Screen::Tutorial(_) => "NEXT LESSON",
+                _ => "NEXT LEVEL",
+            },
+            HudAction::Menu => "MAIN MENU",
+            HudAction::Pause => unreachable!("pause toggle is not in the overlay"),
+        };
+        draw_hud_button(d, button, hud, hue, label, hover == Some(button.action));
+    }
+}
+
+fn draw_hud_button(
+    d: &mut dyn Renderer,
+    button: &HudButton,
+    hud: &HudLayout,
+    hue: Hue,
+    label: &str,
+    active: bool,
+) {
+    let fill = hue.tint(if active {
+        PALETTE.jelly[4]
+    } else {
+        PALETTE.jelly[2]
+    });
+    let shadow = hue.tint(PALETTE.hud_shadow);
+    let edge = render::Color::new(0, 0, 0, 255);
+    let x = button.x as f32;
+    let y = button.y as f32;
+
+    d.rect(
+        x + hud.texel,
+        y + hud.texel,
+        button.w as f32,
+        button.h as f32,
+        shadow,
+    );
+    d.rect(x, y, button.w as f32, button.h as f32, fill);
+    let text_width = d.measure_text(label, hud.score_font) as f32;
+    d.text(
+        label,
+        x + (button.w as f32 - text_width) * 0.5,
+        y + (button.h as f32 - hud.score_font as f32) * 0.5,
+        hud.score_font,
+        edge,
+    );
 }
 
 /// Lowest canvas resolution the game is authored for. Every upscale level is
@@ -1095,14 +1413,13 @@ fn pressed_direction(rl: &RaylibHandle) -> Option<Direction> {
     }
 }
 
-/// Swipe-to-move and tap-to-reroll for touch screens. raylib maps Android
+/// Swipe-to-move and tap-to-pause for touch screens. raylib maps Android
 /// touches to left mouse button events, with positions in real window pixels.
 #[cfg(target_os = "android")]
 #[derive(Default)]
 struct TouchInput {
     start: Option<raylib::prelude::Vector2>,
     direction: Option<Direction>,
-    reroll: bool,
     menu_tap: bool,
     tapped: bool,
     tap_pos: Option<Vec2>,
@@ -1112,7 +1429,6 @@ struct TouchInput {
 impl TouchInput {
     fn update(&mut self, rl: &RaylibHandle, screen: Vec2) {
         self.direction = None;
-        self.reroll = false;
         self.menu_tap = false;
         self.tapped = false;
         self.tap_pos = None;
@@ -1142,8 +1458,6 @@ impl TouchInput {
                 } else {
                     Direction::Up
                 });
-            } else if end.x > screen.x - screen.x * 0.2 && end.y > screen.y - screen.y * 0.12 {
-                self.reroll = true;
             } else if end.x < screen.x * 0.2 && end.y < screen.y * 0.12 {
                 self.menu_tap = true;
             }
@@ -1163,85 +1477,11 @@ mod tests {
         assert_eq!(icon.height(), 64);
     }
 
-    struct TestRenderer;
-
-    impl Renderer for TestRenderer {
-        fn clear(&mut self, _color: render::Color) {}
-
-        fn rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: render::Color) {}
-
-        fn text(&mut self, _text: &str, _x: f32, _y: f32, _size: i32, _color: render::Color) {}
-
-        fn measure_text(&self, text: &str, size: i32) -> i32 {
-            (text.chars().count() as i32 * size + 1) / 2
-        }
-
-        fn world(&mut self, _camera: render::Camera, draw: &mut dyn FnMut(&mut dyn Renderer)) {
-            draw(self);
-        }
-    }
-
     #[test]
     fn menu_hue_cycles_with_time() {
         assert_eq!(menu_hue(0.0), Hue::from_degrees(MENU_HUE_START));
         assert_ne!(menu_hue(0.0), menu_hue(1.0));
         assert_eq!(menu_hue(15.0), menu_hue(0.0));
-    }
-
-    #[test]
-    fn landscape_tutorial_hint_fits_beside_the_title() {
-        let hud = HudLayout::new(MIN_UPSCALE);
-        // The hint strip starts after the longest lesson title in the score slot.
-        let left_width = hud.panel_min_width.max(
-            tutorial::LEVELS
-                .iter()
-                .map(|lesson| {
-                    TestRenderer.measure_text(lesson.title, hud.score_font) + 2 * hud.margin
-                })
-                .max()
-                .expect("tutorial has lessons"),
-        );
-        let screen = Vec2::new(MIN_WINDOW_HEIGHT as f32, MIN_WINDOW_WIDTH as f32);
-        let layout = tutorial_hud_layout(&TestRenderer, &hud, 1, left_width, screen)
-            .expect("tutorial lesson 1 has a HUD layout");
-        let max_width = screen.x as i32 - layout.x - hud.margin;
-
-        assert!(layout.x > left_width);
-        assert_eq!(layout.y, hud.score_y);
-        assert!(!layout.lines.is_empty());
-        assert!(
-            layout
-                .lines
-                .iter()
-                .all(|line| TestRenderer.measure_text(line, layout.body_font) <= max_width)
-        );
-        assert!(layout.height <= screen.y as i32 / 3);
-    }
-
-    #[test]
-    fn portrait_tutorial_hints_wrap_below_the_hud() {
-        let screen = Vec2::new(600.0, 1200.0);
-        let hud = HudLayout::new(choose_upscale(screen, MIN_UPSCALE));
-        let max_width = screen.x as i32 - 2 * hud.margin;
-
-        for index in 0..tutorial::COUNT {
-            // Even a left panel as wide as the screen cannot push the hint
-            // sideways in portrait: it starts at the margin, below the rows.
-            let layout = tutorial_hud_layout(&TestRenderer, &hud, index, screen.x as i32, screen)
-                .expect("every tutorial lesson has a HUD layout");
-
-            assert_eq!(layout.x, hud.margin);
-            assert!(layout.y >= hud.panel_height);
-            assert!(!layout.lines.is_empty());
-            assert!(
-                layout
-                    .lines
-                    .iter()
-                    .all(|line| { TestRenderer.measure_text(line, layout.body_font) <= max_width }),
-                "lesson {index} hint overflows the portrait screen"
-            );
-            assert!(layout.height <= screen.y as i32 / 3);
-        }
     }
 
     #[test]
@@ -1289,6 +1529,63 @@ mod tests {
         assert_eq!(large.texel, HUD_COIN_SCALE * 5.0);
         assert_eq!(large.score_font, HUD_SCORE_FONT * 5);
         assert_eq!(large.panel_height, HUD_PANEL_HEIGHT * 5);
+    }
+
+    #[test]
+    fn pause_button_sits_inside_the_full_width_hud() {
+        let screen = Vec2::new(MIN_WINDOW_WIDTH as f32, MIN_WINDOW_HEIGHT as f32);
+        let hud = HudLayout::new(MIN_UPSCALE);
+        let toggle = pause_toggle(&hud, screen);
+
+        assert!(toggle.x > 0);
+        assert!(toggle.x + toggle.w <= screen.x as i32);
+        assert!(toggle.y >= 0);
+        assert!(toggle.y + toggle.h <= hud.panel_height);
+        let center = Vec2::new(
+            (toggle.x + toggle.w / 2) as f32,
+            (toggle.y + toggle.h / 2) as f32,
+        );
+        assert_eq!(
+            hud_action_at(&hud, screen, center, false),
+            Some(HudAction::Pause)
+        );
+        assert_eq!(
+            hud_action_at(&hud, screen, Vec2::new(1.0, 1.0), false),
+            None
+        );
+    }
+
+    #[test]
+    fn pause_menu_buttons_fit_and_map_to_actions() {
+        let screen = Vec2::new(MIN_WINDOW_WIDTH as f32, MIN_WINDOW_HEIGHT as f32);
+        let hud = HudLayout::new(MIN_UPSCALE);
+        let layout = pause_layout(&hud, screen);
+
+        for (i, button) in layout.buttons.iter().enumerate() {
+            assert!(button.x >= layout.panel_x);
+            assert!(button.y >= layout.panel_y);
+            assert!(button.x + button.w <= layout.panel_x + layout.panel_w);
+            assert!(button.y + button.h <= layout.panel_y + layout.panel_h);
+            if i > 0 {
+                let previous = layout.buttons[i - 1];
+                assert!(previous.y + previous.h < button.y);
+            }
+            let center = Vec2::new(
+                (button.x + button.w / 2) as f32,
+                (button.y + button.h / 2) as f32,
+            );
+            assert_eq!(
+                hud_action_at(&hud, screen, center, true),
+                Some(button.action)
+            );
+        }
+
+        let [resume, next, menu] = layout.buttons;
+        assert!(next.y - (resume.y + resume.h) > hud.gap);
+        assert_eq!(
+            layout.panel_y + layout.panel_h - (menu.y + menu.h),
+            hud.margin
+        );
     }
 
     #[test]

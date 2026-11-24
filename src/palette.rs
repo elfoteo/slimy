@@ -47,6 +47,7 @@ pub struct Palette {
     pub gem_shadow: Gray,
     pub hud_score: Gray,
     pub hud_info: Gray,
+    #[cfg(debug_assertions)]
     pub hud_seed: Gray,
 
     pub fish_idle: FishGrays,
@@ -76,6 +77,7 @@ pub const PALETTE: Palette = Palette {
     gem_shadow: 145,
     hud_score: 235,
     hud_info: 200,
+    #[cfg(debug_assertions)]
     hud_seed: 130,
 
     fish_idle: FishGrays {

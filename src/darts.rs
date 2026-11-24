@@ -444,7 +444,8 @@ fn draw_turret(
     let frame = TurretFrame::around(grid, cell, turret.dir);
 
     if charge > 0.0 {
-        draw_charge_beam(d, grid, puffers, cell, turret.dir, hue, time, charge, blink);
+        let color = charge_beam_color(hue, time, charge, blink);
+        draw_charge_beam(d, grid, puffers, cell, turret.dir, color);
     }
 
     let art = PixelArt::cell(grid, cell);
@@ -573,16 +574,20 @@ fn draw_turret(
     }
 }
 
+fn charge_beam_color(hue: Hue, time: f32, charge: f32, blink: bool) -> Color {
+    let pulse = 0.85 + 0.15 * (time * 18.0).sin();
+    let alpha = ((180.0 + 60.0 * charge) * pulse).round().clamp(0.0, 255.0) as u8;
+    let gray: u8 = if blink { 255 } else { 220 };
+    hue.tint_alpha(gray, alpha)
+}
+
 fn draw_charge_beam(
     d: &mut dyn Renderer,
     grid: &Grid,
     puffers: &Puffers,
     cell: (i32, i32),
     dir: Direction,
-    hue: Hue,
-    time: f32,
-    charge: f32,
-    blink: bool,
+    color: Color,
 ) {
     let (dx, dy) = dir.delta();
     let mut next = (cell.0 + dx, cell.1 + dy);
@@ -599,10 +604,6 @@ fn draw_charge_beam(
     let vector = dir_vector(dir);
     let start = Vec2::new(center.x + vector.x * CELL_SIZE * 0.5, center.y + vector.y * CELL_SIZE * 0.5);
     let length = tiles as f32 * CELL_SIZE;
-    let pulse = 0.85 + 0.15 * (time * 18.0).sin();
-    let alpha = ((180.0 + 60.0 * charge) * pulse).round().clamp(0.0, 255.0) as u8;
-    let gray: u8 = if blink { 255 } else { 220 };
-    let color = hue.tint_alpha(gray, alpha);
     let thickness = TILE_SCALE;
 
     match dir {

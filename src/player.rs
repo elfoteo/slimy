@@ -373,6 +373,24 @@ impl Player {
         }
     }
 
+    /// Grab a new surface after the one the jelly rested against disappears.
+    ///
+    /// `lost` is the direction from the jelly's cell to the surface that just
+    /// vanished (an opened door). Another adjacent solid wins; if none is left,
+    /// keep the current pose so the jelly simply floats where it is.
+    pub fn stick_to_nearby_surface(&mut self, grid: &Grid, lost: Direction) {
+        let Some(dir) = grid
+            .solid_neighbors(self.cell.0, self.cell.1)
+            .find(|&dir| dir != lost)
+        else {
+            return;
+        };
+        self.n = surface_normal(dir);
+        // Nudge the springs without discarding the landing squash.
+        self.s_py.v -= 1.0;
+        self.s_px.v += 0.5;
+    }
+
     /// Returns and clears the cells crossed since the last call.
     pub fn take_visited(&mut self) -> Vec<(i32, i32)> {
         std::mem::take(&mut self.visited)
@@ -656,6 +674,39 @@ mod tests {
 
         let left = Vec2::new(-1.0, 0.0);
         assert!(same_dir(player.n, left));
+    }
+
+    #[test]
+    fn jelly_resticks_to_another_surface_when_a_door_opens() {
+        let mut grid = Grid::filled(5, 3, CellType::Wall, Vec2::new(0.0, 0.0));
+        grid.set(1, 1, CellType::Air);
+        grid.set(2, 1, CellType::Door);
+        let mut player = Player::new((1, 1), &grid);
+
+        player.press(Direction::Right, &grid);
+        assert!(
+            same_dir(player.n, Vec2::new(-1.0, 0.0)),
+            "stuck to the door"
+        );
+
+        grid.set(2, 1, CellType::Air);
+        player.stick_to_nearby_surface(&grid, Direction::Right);
+
+        // The door is gone, but the floor is still there and is the preferred
+        // surface, so the jelly drops onto it instead of hanging in mid-air.
+        assert!(same_dir(player.n, Vec2::new(0.0, -1.0)));
+    }
+
+    #[test]
+    fn jelly_keeps_floating_when_no_surface_is_left() {
+        let grid = Grid::filled(3, 3, CellType::Air, Vec2::new(0.0, 0.0));
+        let mut player = Player::new((1, 1), &grid);
+        player.n = Vec2::new(-1.0, 0.0);
+
+        player.stick_to_nearby_surface(&grid, Direction::Right);
+
+        // A zero normal would collapse the drawn silhouette into a line.
+        assert_eq!(player.n, Vec2::new(-1.0, 0.0));
     }
 
     #[test]

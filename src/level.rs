@@ -1,12 +1,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::MAX_VISIBLE_CELLS;
+use crate::{HUD_PANEL_HEIGHT, MAX_VISIBLE_CELLS, MIN_UPSCALE};
 use crate::coins::Coins;
 use crate::darts::{Darts, MAX_FREE_TILES, MIN_FREE_TILES};
 use crate::effects::Effects;
 use crate::grates::{GrateFaces, Grates};
-use crate::grid::{CELL_SIZE, CellType, Direction, Grid};
+use crate::grid::{CELL_SIZE, CellType, Direction, Grid, TILE_SCALE};
+use crate::keys::{Keys, MAX_HELD_KEYS};
 use crate::palette::Hue;
 use crate::puffer::Puffers;
 use crate::render::Vec2;
@@ -91,12 +92,18 @@ const HUE_Y_DEGREES: f32 = 17.0;
 /// stricter than the literal 15-cell cap.
 const VIEW_MARGIN_CELLS: f32 = 2.0;
 
+/// The full-width HUD hides the top slice of the world. Its height is constant
+/// in canvas texels at every upscale, so it can be converted to cells once.
+const HUD_PANEL_CELLS: f32 =
+    (HUD_PANEL_HEIGHT as f32 / MIN_UPSCALE as f32) / (CELL_SIZE / TILE_SCALE);
+
 /// Half the camera view generation must account for, in world pixels. A slide
 /// starts with no look-ahead, so this is how far a player can see when deciding
 /// which way to go. Large windows can reveal up to [`MAX_VISIBLE_CELLS`] cells
-/// per axis, not just the 368x448 minimum.
+/// per axis, but the full-width HUD covers part of the vertical view.
 const VIEW_HALF_WIDTH: f32 = (MAX_VISIBLE_CELLS + VIEW_MARGIN_CELLS) * CELL_SIZE * 0.5;
-const VIEW_HALF_HEIGHT: f32 = VIEW_HALF_WIDTH;
+const VIEW_HALF_HEIGHT: f32 =
+    (MAX_VISIBLE_CELLS - HUD_PANEL_CELLS + VIEW_MARGIN_CELLS) * CELL_SIZE * 0.5;
 
 type Point = (i32, i32);
 type Edge = (Point, Point);
@@ -158,6 +165,7 @@ impl Room {
 pub struct Level {
     pub grid: Grid,
     pub coins: Coins,
+    pub keys: Keys,
     pub spikes: Spikes,
     pub puffers: Puffers,
     pub grates: Grates,
@@ -236,6 +244,7 @@ impl Level {
     pub fn from_parts(
         grid: Grid,
         coins: impl IntoIterator<Item = Point>,
+        keys: impl IntoIterator<Item = Point>,
         grates: HashMap<Point, GrateFaces>,
         darts: HashMap<Point, Direction>,
         spawn: Point,
@@ -257,6 +266,7 @@ impl Level {
             effects: Effects::new(seed),
             grid,
             coins: Coins::new(coins),
+            keys: Keys::new(keys),
             spawn,
             number,
             node_hues,
@@ -365,11 +375,63 @@ fn finish_level(
     let puffers = Puffers::new(&grid, rng.next_u64());
     let darts = Darts::new(dart_placements);
     let effects = Effects::new(rng.next_u64());
+    // Door placement uses hazard-aware reachability; pass grates as empty for simplicity.
+    let (mut keys, mut door_placements) =
+        place_keys_and_doors(&mut grid, spawn, &coins, &grates, rng, number);
+
+    let doors_valid = |grid: &mut Grid, spawn: Point, grates: &Grates, doors: &[Point]| -> bool {
+        if safe_collectible_cells_with_hazards(grid, spawn, grates).is_none() {
+            return false;
+        }
+        let before = reachable_cells_with_grates(grid, spawn, grates);
+        let plain = reachable_cells(grid, spawn);
+        let open = reachable_cells_with_hazards_doors_passable(grid, spawn, grates);
+        if before.len() >= 20 && open.len() * 100 / before.len() < 45 {
+            return false;
+        }
+        if plain.len() >= 20 && open.len() * 100 / plain.len() < 25 {
+            return false;
+        }
+        // Keys have to be collectible without spending any of them, and every
+        // door must lock away at least one coin on its own.
+        let closed = reachable_cells_with_hazards_blocking_doors(grid, spawn, grates);
+        if keys.cells().any(|c| !closed.contains(&c)) {
+            return false;
+        }
+        if !doors
+            .iter()
+            .copied()
+            .all(|door| door_is_required(grid, spawn, grates, &open, &coins, door))
+        {
+            return false;
+        }
+        let reachable = puffer_targets_with_doors_passable(grid, spawn, grates);
+        for y in 0..grid.height() as i32 {
+            for x in 0..grid.width() as i32 {
+                if grid.cell(x, y).is_some_and(|c| c.kind == CellType::Puffer) {
+                    let hittable =
+                        (-1..=1).any(|dy| (-1..=1).any(|dx| reachable.contains(&(x + dx, y + dy))));
+                    if !hittable {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    if !doors_valid(&mut grid, spawn, &grates, &door_placements) {
+        for d in door_placements.drain(..) {
+            grid.set(d.0, d.1, CellType::Air);
+        }
+        keys = Keys::new(Vec::new());
+    }
     let node_hues = build_node_hues(&grid, spawn, layout);
 
     Some(Level {
         grid,
         coins,
+        keys,
         spikes,
         puffers,
         grates,
@@ -420,6 +482,7 @@ fn finish_level_unchecked(
     Level {
         grid,
         coins,
+        keys: Keys::new(Vec::new()),
         spikes,
         puffers,
         grates,
@@ -1003,6 +1066,333 @@ fn corridor_hits_spawn(grid: &Grid, from: Point, dir: Direction, spawn: Point) -
     }
 
     false
+}
+
+fn wanted_keys(number: u32) -> usize {
+    if number <= 1 {
+        0
+    } else if number <= 2 {
+        1
+    } else {
+        (1 + (number as usize - 2) / 3).min(MAX_HELD_KEYS)
+    }
+}
+
+/// Minimum Manhattan gap between a door and its key. A dash covers several
+/// cells at once, so a key only four cells away still reads as "right there".
+const MIN_KEY_DOOR_DISTANCE: i32 = 6;
+
+/// Whether a key sits far enough from this door and any already placed one.
+fn key_far_from_doors(grid: &Grid, key: Point, door: Point, doors: &[Point]) -> bool {
+    std::iter::once(door).chain(doors.iter().copied()).all(|d| {
+        (key.0 - d.0).abs() + (key.1 - d.1).abs() >= MIN_KEY_DOOR_DISTANCE
+            && !key_on_slide_from_door(grid, d, key)
+    })
+}
+
+/// Whether a key lies on one straight slide starting at the door cell. Even a
+/// distant key feels adjacent when a single dash reaches it.
+fn key_on_slide_from_door(grid: &Grid, door: Point, key: Point) -> bool {
+    for dir in Direction::ALL {
+        let (dx, dy) = dir.delta();
+        let mut cell = door;
+        loop {
+            let next = (cell.0 + dx, cell.1 + dy);
+            let passable = grid.cell(next.0, next.1).is_some_and(|c| {
+                matches!(c.kind, CellType::Air | CellType::Puffer | CellType::Door)
+            });
+            if !passable {
+                break;
+            }
+            cell = next;
+            if cell == key {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn place_keys_and_doors(
+    grid: &mut Grid,
+    spawn: Point,
+    coins: &Coins,
+    grates: &Grates,
+    rng: &mut Rng,
+    number: u32,
+) -> (Keys, Vec<Point>) {
+    let wanted = wanted_keys(number);
+    if wanted == 0 {
+        return (Keys::new(Vec::new()), Vec::new());
+    }
+
+    // Candidate doors: air cells on straight corridor segments, not spawn/coin, with
+    // air on both sides along axis and walls on sides? Simpler: any air cell whose removal
+    // splits reachable walkable area into components, with at least one coin in non-spawn component.
+    let mut candidates: Vec<Point> = Vec::new();
+    for y in 1..grid.height() as i32 - 1 {
+        for x in 1..grid.width() as i32 - 1 {
+            let p = (x, y);
+            if p == spawn || coins.contains(p) {
+                continue;
+            }
+            if grid.cell(x, y).is_some_and(|c| c.kind == CellType::Air) {
+                candidates.push(p);
+            }
+        }
+    }
+    rng.shuffle(&mut candidates);
+
+    let mut doors = Vec::new();
+    let mut key_cells = Vec::new();
+    let coins_set: HashSet<Point> = coins.cells().collect();
+
+    let try_place = |p: Point,
+                     strict: bool,
+                     doors: &mut Vec<Point>,
+                     key_cells: &mut Vec<Point>,
+                     grid: &mut Grid| {
+        if doors.len() >= wanted || key_cells.contains(&p) || doors.contains(&p) {
+            return;
+        }
+        // A later door must not land beside a key placed for an earlier one.
+        if !key_cells
+            .iter()
+            .all(|&key| key_far_from_doors(grid, key, p, doors))
+        {
+            return;
+        }
+        let ncount = grid.walkable_neighbor_count(p.0, p.1);
+        if strict && ncount != 2 {
+            return;
+        }
+        if !strict && ncount < 2 {
+            return;
+        }
+        let near_puffer = (-1..=1).any(|dy| {
+            (-1..=1).any(|dx| {
+                grid.cell(p.0 + dx, p.1 + dy)
+                    .is_some_and(|c| c.kind == CellType::Puffer)
+            })
+        });
+        if near_puffer {
+            return;
+        }
+        let in_dart_corridor = Direction::ALL.iter().any(|&dir| {
+            let (dx, dy) = dir.delta();
+            let mut c = p;
+            for _ in 0..=MAX_FREE_TILES {
+                c = (c.0 - dx, c.1 - dy);
+                match grid.cell(c.0, c.1).map(|cell| cell.kind) {
+                    Some(CellType::Dart) => return true,
+                    Some(CellType::Air) | Some(CellType::Door) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        if in_dart_corridor {
+            return;
+        }
+
+        let reach_before = reachable_cells_with_hazards_blocking_doors(grid, spawn, grates);
+        grid.set(p.0, p.1, CellType::Door);
+        let reach = reachable_cells_with_hazards_blocking_doors(grid, spawn, grates);
+        // The door has to be what cuts a coin off. A door that gates nothing can
+        // be ignored entirely, so it must not consume a key.
+        let gates_coin = coins_set
+            .iter()
+            .copied()
+            .any(|c| reach_before.contains(&c) && !reach.contains(&c));
+        if !gates_coin {
+            grid.set(p.0, p.1, CellType::Air);
+            return;
+        }
+        // Earlier keys must stay reachable before any door is opened.
+        if key_cells.iter().any(|k| !reach.contains(k)) {
+            grid.set(p.0, p.1, CellType::Air);
+            return;
+        }
+        let mut key_candidates: Vec<Point> = reach
+            .iter()
+            .copied()
+            .filter(|&c| c != spawn && !coins_set.contains(&c) && !key_cells.contains(&c) && c != p)
+            .filter(|&c| {
+                grid.cell(c.0, c.1)
+                    .is_some_and(|cell| cell.kind == CellType::Air)
+            })
+            .filter(|&c| key_far_from_doors(grid, c, p, doors))
+            .collect();
+        // Pick the farthest reachable floor: the player should have to fetch
+        // the key and come back, not trip over it next to the locked door.
+        key_candidates.sort_unstable_by_key(|&c| {
+            let door_d = (c.0 - p.0).abs() + (c.1 - p.1).abs();
+            let spawn_d = (c.0 - spawn.0).abs() + (c.1 - spawn.1).abs();
+            (Reverse(door_d), Reverse(spawn_d), c)
+        });
+        let pick = key_candidates.first().copied();
+        if let Some(key) = pick {
+            doors.push(p);
+            key_cells.push(key);
+        } else {
+            grid.set(p.0, p.1, CellType::Air);
+        }
+    };
+
+    let baseline_reach = reachable_cells_with_hazards_doors_passable(grid, spawn, grates);
+    let baseline_grate_reach = reachable_cells_with_grates(grid, spawn, grates);
+
+    let puffer_zones_ok = |grid: &Grid| -> bool {
+        let reachable = puffer_targets_with_doors_passable(grid, spawn, grates);
+        for y in 0..grid.height() as i32 {
+            for x in 0..grid.width() as i32 {
+                if grid.cell(x, y).is_some_and(|c| c.kind == CellType::Puffer) {
+                    let hittable =
+                        (-1..=1).any(|dy| (-1..=1).any(|dx| reachable.contains(&(x + dx, y + dy))));
+                    if !hittable {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    let reachable_cells_treating_doors_as_air = |grid: &Grid, grates: &Grates| -> HashSet<Point> {
+        // Reuse doors-passable hazard graph for "after hazards" and slide_target-like walk for grates/plain.
+        let mut seen = HashSet::from([spawn]);
+        let mut queue = VecDeque::from([spawn]);
+        while let Some(from) = queue.pop_front() {
+            for direction in Direction::ALL {
+                let (dx, dy) = direction.delta();
+                let mut current = from;
+                loop {
+                    let next = (current.0 + dx, current.1 + dy);
+                    match grid.cell(next.0, next.1).map(|c| c.kind) {
+                        Some(CellType::Air) | Some(CellType::Puffer) | Some(CellType::Door) => {
+                            current = next
+                        }
+                        _ => break,
+                    }
+                }
+                if current != from && !grates.blocks(current, direction) && seen.insert(current) {
+                    queue.push_back(current);
+                }
+            }
+        }
+        let mut cells = HashSet::new();
+        let mut q = VecDeque::from([spawn]);
+        let mut seen2 = HashSet::from([spawn]);
+        cells.insert(spawn);
+        while let Some(from) = q.pop_front() {
+            for direction in Direction::ALL {
+                let (dx, dy) = direction.delta();
+                let mut current = from;
+                loop {
+                    let next = (current.0 + dx, current.1 + dy);
+                    match grid.cell(next.0, next.1).map(|c| c.kind) {
+                        Some(CellType::Air) | Some(CellType::Puffer) | Some(CellType::Door) => {
+                            current = next;
+                            cells.insert(current);
+                        }
+                        _ => break,
+                    }
+                }
+                if current != from && !grates.blocks(current, direction) && seen2.insert(current) {
+                    q.push_back(current);
+                }
+            }
+        }
+        let _ = seen;
+        cells
+    };
+
+    let plain_reach_treating_doors_as_air = |grid: &Grid| -> HashSet<Point> {
+        let mut cells = HashSet::from([spawn]);
+        let mut seen = HashSet::from([spawn]);
+        let mut q = VecDeque::from([spawn]);
+        while let Some(from) = q.pop_front() {
+            for direction in Direction::ALL {
+                let (dx, dy) = direction.delta();
+                let mut current = from;
+                loop {
+                    let next = (current.0 + dx, current.1 + dy);
+                    match grid.cell(next.0, next.1).map(|c| c.kind) {
+                        Some(CellType::Air) | Some(CellType::Puffer) | Some(CellType::Door) => {
+                            current = next;
+                            cells.insert(current);
+                        }
+                        _ => break,
+                    }
+                }
+                if current != from && seen.insert(current) {
+                    q.push_back(current);
+                }
+            }
+        }
+        cells
+    };
+
+    let baseline_plain = plain_reach_treating_doors_as_air(grid);
+
+    let cutoff_ok = |grid: &Grid| -> bool {
+        let after = reachable_cells_with_hazards_doors_passable(grid, spawn, grates);
+        let baseline_count = baseline_reach.len().max(1);
+        let kept = after.len() as f32 / baseline_count as f32;
+        let after_grates = reachable_cells_treating_doors_as_air(grid, grates);
+        let grate_base = baseline_grate_reach.len().max(1);
+        let kept_grates = after_grates.len() as f32 / grate_base as f32;
+        let after_plain = plain_reach_treating_doors_as_air(grid);
+        let plain_base = baseline_plain.len().max(1);
+        let kept_plain = after_plain.len() as f32 / plain_base as f32;
+        kept >= 0.45 && kept_grates >= 0.45 && kept_plain >= 0.25
+    };
+
+    let try_place_validated = |p: Point,
+                               strict: bool,
+                               doors: &mut Vec<Point>,
+                               key_cells: &mut Vec<Point>,
+                               grid: &mut Grid| {
+        let before_keys = key_cells.clone();
+        let before_doors = doors.clone();
+        try_place(p, strict, doors, key_cells, grid);
+        if doors.len() != before_doors.len() && (!puffer_zones_ok(grid) || !cutoff_ok(grid)) {
+            // revert
+            if let Some(&d) = doors.last() {
+                grid.set(d.0, d.1, CellType::Air);
+            }
+            *doors = before_doors;
+            *key_cells = before_keys;
+        }
+    };
+
+    for &p in &candidates {
+        if doors.len() >= wanted {
+            break;
+        }
+        try_place_validated(p, true, &mut doors, &mut key_cells, grid);
+    }
+    if doors.len() < wanted {
+        for &p in &candidates {
+            if doors.len() >= wanted {
+                break;
+            }
+            try_place_validated(p, false, &mut doors, &mut key_cells, grid);
+        }
+    }
+
+    // Make sure doors that didn't get paired are restored (shouldn't happen), and dedupe keys.
+    key_cells.sort_unstable();
+    key_cells.dedup();
+    if key_cells.len() != doors.len() {
+        // If mismatch, keep only matching prefix by revalidating simply: drop extra doors.
+        let keep = key_cells.len().min(doors.len());
+        for &d in &doors[keep..] {
+            grid.set(d.0, d.1, CellType::Air);
+        }
+        doors.truncate(keep);
+    }
+    (Keys::new(key_cells), doors)
 }
 
 /// Places solid dart turrets on existing wall cells.
@@ -1735,7 +2125,10 @@ fn safe_collectible_cells_with_hazards(
     spawn: Point,
     grates: &Grates,
 ) -> Option<HashSet<Point>> {
-    safe_collectible_cells_from_graph(&slide_graph_with_hazards(grid, spawn, grates))
+    // Doors are passable in solvability analysis because keys are placed to open them.
+    safe_collectible_cells_from_graph(&slide_graph_with_hazards_doors_passable(
+        grid, spawn, grates,
+    ))
 }
 
 fn safe_collectible_cells_from_graph(
@@ -1843,11 +2236,28 @@ fn slide_graph_with_grates(
 }
 
 /// Hazard-aware slide graph: omits slides ending on active grate faces and
-/// treats pufferfish cells as deadly obstacles (their cells kill on touch).
+/// treats pufferfish cells as deadly obstacles. Closed doors block.
 fn slide_graph_with_hazards(
     grid: &Grid,
     spawn: Point,
     grates: &Grates,
+) -> HashMap<Point, Vec<(Point, Vec<Point>)>> {
+    slide_graph_with_hazards_impl(grid, spawn, grates, false)
+}
+
+fn slide_graph_with_hazards_doors_passable(
+    grid: &Grid,
+    spawn: Point,
+    grates: &Grates,
+) -> HashMap<Point, Vec<(Point, Vec<Point>)>> {
+    slide_graph_with_hazards_impl(grid, spawn, grates, true)
+}
+
+fn slide_graph_with_hazards_impl(
+    grid: &Grid,
+    spawn: Point,
+    grates: &Grates,
+    doors_passable: bool,
 ) -> HashMap<Point, Vec<(Point, Vec<Point>)>> {
     let mut graph = HashMap::new();
     let mut seen = HashSet::from([spawn]);
@@ -1857,7 +2267,9 @@ fn slide_graph_with_hazards(
         let mut edges = Vec::new();
 
         for direction in Direction::ALL {
-            let Some((target, passed)) = slide_path_avoiding_puffers(grid, pos, direction) else {
+            let Some((target, passed)) =
+                slide_path_avoiding_puffers(grid, pos, direction, doors_passable)
+            else {
                 continue;
             };
             if target == pos || grates.blocks(target, direction) {
@@ -1880,6 +2292,7 @@ fn slide_path_avoiding_puffers(
     grid: &Grid,
     from: Point,
     direction: Direction,
+    doors_passable: bool,
 ) -> Option<(Point, Vec<Point>)> {
     let (dx, dy) = direction.delta();
     let mut current = from;
@@ -1896,12 +2309,17 @@ fn slide_path_avoiding_puffers(
                 current = next;
                 passed.push(next);
             }
+            crate::grid::CellType::Door if doors_passable => {
+                current = next;
+                passed.push(next);
+            }
             // Pufferfish cells are always lethal on contact.
             crate::grid::CellType::Puffer => return None,
-            // Turrets are solid blocks and stop slides like any other wall.
+            // Solid blocks stop slides.
             crate::grid::CellType::Wall
             | crate::grid::CellType::Spike
-            | crate::grid::CellType::Dart => return Some((current, passed)),
+            | crate::grid::CellType::Dart
+            | crate::grid::CellType::Door => return Some((current, passed)),
         }
     }
 }
@@ -1973,6 +2391,54 @@ fn slide_impacts(grid: &Grid, spawn: Point) -> ImpactStarts {
     impacts
 }
 
+#[cfg(test)]
+fn slide_impacts_doors_passable(grid: &Grid, spawn: Point) -> ImpactStarts {
+    let mut impacts: ImpactStarts = HashMap::new();
+    let mut seen = HashSet::from([spawn]);
+    let mut queue = VecDeque::from([spawn]);
+
+    while let Some(from) = queue.pop_front() {
+        for direction in Direction::ALL {
+            let (dx, dy) = direction.delta();
+            let mut current = from;
+            loop {
+                let next = (current.0 + dx, current.1 + dy);
+                match grid.cell(next.0, next.1).map(|c| c.kind) {
+                    Some(CellType::Air) | Some(CellType::Puffer) | Some(CellType::Door) => {
+                        current = next
+                    }
+                    _ => break,
+                }
+            }
+            if current == from {
+                continue;
+            }
+            impacts.entry((current, direction)).or_default().push(from);
+            if seen.insert(current) {
+                queue.push_back(current);
+            }
+        }
+    }
+
+    impacts
+}
+
+fn puffer_targets_with_doors_passable(
+    grid: &Grid,
+    spawn: Point,
+    grates: &Grates,
+) -> HashSet<Point> {
+    let graph = slide_graph_with_hazards_doors_passable(grid, spawn, grates);
+    let mut targets = HashSet::new();
+    for edges in graph.values() {
+        for (target, passed) in edges {
+            targets.insert(*target);
+            targets.extend(passed.iter().copied());
+        }
+    }
+    targets
+}
+
 /// Maps every cell crossed by a safe slide to the stopping positions that can
 /// start that slide. Used to keep pufferfish centres off slides whose start is
 /// too far away to see them.
@@ -2005,7 +2471,45 @@ fn reachable_cells_with_grates(grid: &Grid, spawn: Point, grates: &Grates) -> Ha
 }
 
 fn reachable_cells_with_hazards(grid: &Grid, spawn: Point, grates: &Grates) -> HashSet<Point> {
+    reachable_cells_from_graph(&slide_graph_with_hazards_doors_passable(
+        grid, spawn, grates,
+    ))
+}
+
+fn reachable_cells_with_hazards_blocking_doors(
+    grid: &Grid,
+    spawn: Point,
+    grates: &Grates,
+) -> HashSet<Point> {
     reachable_cells_from_graph(&slide_graph_with_hazards(grid, spawn, grates))
+}
+
+fn reachable_cells_with_hazards_doors_passable(
+    grid: &Grid,
+    spawn: Point,
+    grates: &Grates,
+) -> HashSet<Point> {
+    reachable_cells_from_graph(&slide_graph_with_hazards_doors_passable(
+        grid, spawn, grates,
+    ))
+}
+
+/// Opens one door at a time to check that it alone locks away a coin. The door
+/// is restored before returning, so the caller's grid is unchanged.
+fn door_is_required(
+    grid: &mut Grid,
+    spawn: Point,
+    grates: &Grates,
+    open: &HashSet<Point>,
+    coins: &Coins,
+    door: Point,
+) -> bool {
+    grid.set(door.0, door.1, CellType::Air);
+    let without_door = reachable_cells_with_hazards_blocking_doors(grid, spawn, grates);
+    grid.set(door.0, door.1, CellType::Door);
+    coins
+        .cells()
+        .any(|c| open.contains(&c) && !without_door.contains(&c))
 }
 
 fn reachable_cells_from_graph(graph: &HashMap<Point, Vec<(Point, Vec<Point>)>>) -> HashSet<Point> {
@@ -2411,9 +2915,22 @@ mod tests {
                 assert!(!level.coins.is_empty());
 
                 let collectible = collectible_cells(level);
-                let walkable: HashSet<_> = level.grid.walkable_cells().into_iter().collect();
+                let passable: HashSet<_> = level
+                    .grid
+                    .walkable_cells()
+                    .into_iter()
+                    .chain((0..level.grid.width() as i32).flat_map(|x| {
+                        (0..level.grid.height() as i32).filter_map(move |y| {
+                            level
+                                .grid
+                                .cell(x, y)
+                                .is_some_and(|c| c.kind == CellType::Door)
+                                .then_some((x, y))
+                        })
+                    }))
+                    .collect();
                 assert!(
-                    collectible.is_subset(&walkable),
+                    collectible.is_subset(&passable),
                     "slide path left the walkable floor for seed {seed}, level {number}"
                 );
 
@@ -2450,7 +2967,8 @@ mod tests {
 
         while let Some(pos) = queue.pop_front() {
             for direction in Direction::ALL {
-                let Some((target, passed)) = slide_path_avoiding_puffers(grid, pos, direction)
+                let Some((target, passed)) =
+                    slide_path_avoiding_puffers(grid, pos, direction, true)
                 else {
                     continue;
                 };
@@ -2645,7 +3163,11 @@ mod tests {
                 let level = cached_level(seed, number);
                 let before = reachable_cells_with_grates(&level.grid, level.spawn, &level.grates);
                 let plain = reachable_cells(&level.grid, level.spawn);
-                let after = reachable_cells_with_hazards(&level.grid, level.spawn, &level.grates);
+                let after = reachable_cells_with_hazards_doors_passable(
+                    &level.grid,
+                    level.spawn,
+                    &level.grates,
+                );
                 if before.len() >= 20 {
                     assert!(
                         after.len() * 100 / before.len() >= 45,
@@ -2721,7 +3243,7 @@ mod tests {
         for seed in 0..16u64 {
             for number in 1..=5 {
                 let level = cached_level(seed, number);
-                let impacts = slide_impacts(&level.grid, level.spawn);
+                let impacts = slide_impacts_doors_passable(&level.grid, level.spawn);
 
                 for (wall, faces) in level.grates.placements() {
                     for face in faces.iter() {
@@ -2750,16 +3272,19 @@ mod tests {
     #[test]
     fn hazard_visibility_covers_the_largest_upscaled_view() {
         let from = (10, 10);
-        let reach = (VIEW_HALF_WIDTH / CELL_SIZE - 0.5) as i32;
+        let reach_x = (VIEW_HALF_WIDTH / CELL_SIZE - 0.5) as i32;
+        let reach_y = (VIEW_HALF_HEIGHT / CELL_SIZE - 0.5) as i32;
 
         const {
             assert!(VIEW_HALF_WIDTH >= MAX_VISIBLE_CELLS * CELL_SIZE * 0.5);
+            assert!(HUD_PANEL_CELLS > 0.0);
+            assert!(VIEW_HALF_HEIGHT < VIEW_HALF_WIDTH);
         }
-        assert!(hazard_visible(from, (from.0 + reach, from.1)));
-        assert!(hazard_visible(from, (from.0, from.1 + reach)));
-        assert!(!hazard_visible(from, (from.0 + reach + 1, from.1)));
-        assert!(!hazard_visible(from, (from.0, from.1 + reach + 1)));
-        assert!(!hazard_visible(from, (from.0 - reach - 1, from.1)));
+        assert!(hazard_visible(from, (from.0 + reach_x, from.1)));
+        assert!(hazard_visible(from, (from.0, from.1 + reach_y)));
+        assert!(!hazard_visible(from, (from.0 + reach_x + 1, from.1)));
+        assert!(!hazard_visible(from, (from.0, from.1 + reach_y + 1)));
+        assert!(!hazard_visible(from, (from.0 - reach_x - 1, from.1)));
     }
 
     #[test]
@@ -3033,8 +3558,37 @@ mod tests {
         for seed in seeds {
             for number in 1..=9 {
                 let level = cached_level(seed, number);
-                let reachable =
-                    reachable_cells_with_grates(&level.grid, level.spawn, &level.grates);
+                let reachable = {
+                    // Doors are passable once keys are collected.
+                    let mut cells = HashSet::from([level.spawn]);
+                    let mut seen = HashSet::from([level.spawn]);
+                    let mut q = VecDeque::from([level.spawn]);
+                    while let Some(from) = q.pop_front() {
+                        for direction in Direction::ALL {
+                            let (dx, dy) = direction.delta();
+                            let mut current = from;
+                            loop {
+                                let next = (current.0 + dx, current.1 + dy);
+                                match level.grid.cell(next.0, next.1).map(|c| c.kind) {
+                                    Some(CellType::Air)
+                                    | Some(CellType::Puffer)
+                                    | Some(CellType::Door) => {
+                                        current = next;
+                                        cells.insert(current);
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if current != from
+                                && !level.grates.blocks(current, direction)
+                                && seen.insert(current)
+                            {
+                                q.push_back(current);
+                            }
+                        }
+                    }
+                    cells
+                };
 
                 for y in 0..level.grid.height() as i32 {
                     for x in 0..level.grid.width() as i32 {
@@ -3053,6 +3607,97 @@ mod tests {
                             "puffer at ({x}, {y}) can never hit the player for seed {seed}, level {number}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_and_doors_gate_required_coins() {
+        for seed in 0..64u64 {
+            for number in 2..=8 {
+                let level = cached_level(seed, number);
+                if level.keys.total() == 0 {
+                    continue;
+                }
+                // Every key must be on a walkable/collectible floor cell.
+                for (x, y) in level.keys.cells() {
+                    assert!(
+                        level.grid.is_walkable(x, y),
+                        "key at ({x},{y}) not walkable seed {seed} level {number}"
+                    );
+                }
+                let mut doors = Vec::new();
+                for y in 0..level.grid.height() as i32 {
+                    for x in 0..level.grid.width() as i32 {
+                        if level
+                            .grid
+                            .cell(x, y)
+                            .is_some_and(|c| c.kind == CellType::Door)
+                        {
+                            doors.push((x, y));
+                        }
+                    }
+                }
+                assert_eq!(
+                    doors.len(),
+                    level.keys.total(),
+                    "door/key count mismatch seed {seed} level {number}"
+                );
+                for key in level.keys.cells() {
+                    for door in &doors {
+                        let distance = (key.0 - door.0).abs() + (key.1 - door.1).abs();
+                        assert!(
+                            distance >= MIN_KEY_DOOR_DISTANCE,
+                            "key {key:?} is only {distance} cells from door {door:?} seed {seed} level {number}"
+                        );
+                        assert!(
+                            !key_on_slide_from_door(&level.grid, *door, key),
+                            "key {key:?} is one slide from door {door:?} seed {seed} level {number}"
+                        );
+                    }
+                }
+                // With doors closed, every key is still collectible. Opening
+                // one door at a time must unlock a coin that door alone gates.
+                let closed = reachable_cells_with_hazards_blocking_doors(
+                    &level.grid,
+                    level.spawn,
+                    &level.grates,
+                );
+                let open = reachable_cells_with_hazards_doors_passable(
+                    &level.grid,
+                    level.spawn,
+                    &level.grates,
+                );
+                for key in level.keys.cells() {
+                    assert!(
+                        closed.contains(&key),
+                        "key {key:?} needs a door to be opened seed {seed} level {number}"
+                    );
+                }
+                let mut grid = level.grid.clone();
+                for door in &doors {
+                    assert!(
+                        door_is_required(
+                            &mut grid,
+                            level.spawn,
+                            &level.grates,
+                            &open,
+                            &level.coins,
+                            *door,
+                        ),
+                        "door {door:?} is optional seed {seed} level {number}"
+                    );
+                }
+                // With doors passable in analysis, coins must be safe/collectible; our safe graph treats doors as passable.
+                let safe =
+                    safe_collectible_cells_with_hazards(&level.grid, level.spawn, &level.grates)
+                        .expect("level should be solvable");
+                for (x, y) in level.coins.cells() {
+                    assert!(
+                        safe.contains(&(x, y)),
+                        "coin ({x},{y}) not in safe set seed {seed} level {number}"
+                    );
                 }
             }
         }

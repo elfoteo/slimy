@@ -52,6 +52,7 @@ pub const LEVELS: [TutorialLevel; COUNT] = [
         title: "Puffer",
         hint: "PUFFERS EXPAND INTO A 3x3 AREA. GO AROUND.",
         map: &[
+            "##########",
             "####...###",
             "##...#...#",
             "#..p.#.p.#",

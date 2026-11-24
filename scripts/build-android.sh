@@ -92,11 +92,16 @@ done
 UNSIGNED="$WORK/slimy-unsigned.apk"
 ALIGNED="$WORK/slimy-aligned.apk"
 APK="$OUT/slimy.apk"
+RES="$WORK/res.flata"
 rm -f "$UNSIGNED" "$ALIGNED" "$APK"
+
+echo "==> Compiling launcher icon resources"
+"$AAPT2" compile --dir "$ROOT/android/res" -o "$RES"
 
 echo "==> Packaging APK"
 "$AAPT2" link -o "$UNSIGNED" -I "$ANDROID_JAR" \
     --manifest "$ROOT/android/AndroidManifest.xml" \
+    -R "$RES" \
     --min-sdk-version "$API" --target-sdk-version "${PLATFORM#android-}" \
     --version-code 1 --version-name 0.1
 

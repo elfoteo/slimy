@@ -204,10 +204,11 @@ impl Darts {
     }
 
     /// Draws the animated Chomp turrets and darts in flight. `time` drives the
-    /// same charge blink the reference uses.
-    pub fn draw(&self, d: &mut dyn Renderer, grid: &Grid, hue: Hue, time: f32) {
+    /// same charge blink the reference uses. Charging turrets also draw a beam
+    /// preview along their corridor so off-screen shots are telegraphed.
+    pub fn draw(&self, d: &mut dyn Renderer, grid: &Grid, puffers: &Puffers, hue: Hue, time: f32) {
         for (&cell, turret) in &self.turrets {
-            draw_turret(d, grid, cell, turret, hue, time);
+            draw_turret(d, grid, cell, turret, puffers, hue, time);
         }
         for dart in &self.darts {
             draw_dart(d, grid, dart, hue);
@@ -434,18 +435,24 @@ fn draw_turret(
     grid: &Grid,
     cell: (i32, i32),
     turret: &Turret,
+    puffers: &Puffers,
     hue: Hue,
     time: f32,
 ) {
+    let charge = ((turret.elapsed - (FIRE_INTERVAL - CHARGE_TIME)) / CHARGE_TIME).clamp(0.0, 1.0);
+    let blink = (time * (6.0 + 16.0 * charge)).floor() as i64 % 2 == 1;
+    let frame = TurretFrame::around(grid, cell, turret.dir);
+
+    if charge > 0.0 {
+        draw_charge_beam(d, grid, puffers, cell, turret.dir, hue, time, charge, blink);
+    }
+
     let art = PixelArt::cell(grid, cell);
     let mut facing = FacingArt {
         art: &art,
         renderer: d,
         dir: turret.dir,
     };
-    let charge = ((turret.elapsed - (FIRE_INTERVAL - CHARGE_TIME)) / CHARGE_TIME).clamp(0.0, 1.0);
-    let blink = (time * (6.0 + 16.0 * charge)).floor() as i64 % 2 == 1;
-    let frame = TurretFrame::around(grid, cell, turret.dir);
 
     // Carved fang slit. Air-facing sides keep the continuous two-step wall border
     // drawn by draw_wall_borders in grid.rs. The cavity itself is carved into
@@ -562,6 +569,52 @@ fn draw_turret(
             facing.hollow(17, 5, 6, 6, hue.tint_hazard(5));
         } else if turret.since < 0.16 {
             facing.hollow(18, 4, 8, 8, hue.tint_hazard(4));
+        }
+    }
+}
+
+fn draw_charge_beam(
+    d: &mut dyn Renderer,
+    grid: &Grid,
+    puffers: &Puffers,
+    cell: (i32, i32),
+    dir: Direction,
+    hue: Hue,
+    time: f32,
+    charge: f32,
+    blink: bool,
+) {
+    let (dx, dy) = dir.delta();
+    let mut next = (cell.0 + dx, cell.1 + dy);
+    let mut tiles = 0i32;
+    while tiles < MAX_FREE_TILES && dart_passable(grid, puffers, next) {
+        tiles += 1;
+        next = (next.0 + dx, next.1 + dy);
+    }
+    if tiles <= 0 {
+        return;
+    }
+
+    let center = grid.cell_center(cell);
+    let vector = dir_vector(dir);
+    let start = Vec2::new(center.x + vector.x * CELL_SIZE * 0.5, center.y + vector.y * CELL_SIZE * 0.5);
+    let length = tiles as f32 * CELL_SIZE;
+    let pulse = 0.85 + 0.15 * (time * 18.0).sin();
+    let alpha = ((180.0 + 60.0 * charge) * pulse).round().clamp(0.0, 255.0) as u8;
+    let gray: u8 = if blink { 255 } else { 220 };
+    let color = hue.tint_alpha(gray, alpha);
+    let thickness = TILE_SCALE;
+
+    match dir {
+        Direction::Left | Direction::Right => {
+            let x = if vector.x > 0.0 { start.x } else { start.x - length };
+            let y = (start.y - thickness * 0.5).round();
+            d.rect(x.round(), y, length.round(), thickness, color);
+        }
+        Direction::Up | Direction::Down => {
+            let y = if vector.y > 0.0 { start.y } else { start.y - length };
+            let x = (start.x - thickness * 0.5).round();
+            d.rect(x, y.round(), thickness, length.round(), color);
         }
     }
 }
@@ -724,7 +777,8 @@ mod tests {
         let darts = Darts::new(HashMap::from([((1, 1), Direction::Right)]));
         let hue = Hue::from_degrees(179.0);
         let mut recorder = RectRecorder::default();
-        darts.draw(&mut recorder, &grid, hue, INITIAL_SINCE);
+        let puffers = Puffers::new(&grid, 0);
+        darts.draw(&mut recorder, &grid, &puffers, hue, INITIAL_SINCE);
 
         let left = CELL_SIZE;
         let texel = |n: f32| left + (n + 0.5) * TILE_SCALE;
@@ -754,7 +808,8 @@ mod tests {
         let solid = Grid::filled(3, 3, CellType::Wall, Vec2::new(0.0, 0.0));
         let darts = Darts::new(HashMap::from([((1, 1), Direction::Right)]));
         let mut recorder = RectRecorder::default();
-        darts.draw(&mut recorder, &solid, hue, INITIAL_SINCE);
+        let puffers = Puffers::new(&solid, 0);
+        darts.draw(&mut recorder, &solid, &puffers, hue, INITIAL_SINCE);
         assert_eq!(
             color_at(&recorder.rects, texel(7.0), texel(2.0)),
             Some(hue.tint_wall_outline_inner())
@@ -770,7 +825,8 @@ mod tests {
         front_air.set(2, 1, CellType::Air);
         let darts = Darts::new(HashMap::from([((1, 1), Direction::Right)]));
         let mut recorder = RectRecorder::default();
-        darts.draw(&mut recorder, &front_air, hue, INITIAL_SINCE);
+        let puffers = Puffers::new(&front_air, 0);
+        darts.draw(&mut recorder, &front_air, &puffers, hue, INITIAL_SINCE);
         assert_eq!(
             color_at(&recorder.rects, texel(15.0), texel(2.0)),
             Some(hue.tint_wall_outline())
@@ -792,7 +848,8 @@ mod tests {
         open.set(1, 2, CellType::Air);
         let darts = Darts::new(HashMap::from([((1, 1), Direction::Right)]));
         let mut recorder = RectRecorder::default();
-        darts.draw(&mut recorder, &open, hue, INITIAL_SINCE);
+        let puffers = Puffers::new(&open, 0);
+        darts.draw(&mut recorder, &open, &puffers, hue, INITIAL_SINCE);
         assert_eq!(
             color_at(&recorder.rects, texel(7.0), texel(2.0)),
             Some(hue.tint_hazard_gray(30))

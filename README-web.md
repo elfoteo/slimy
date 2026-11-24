@@ -47,7 +47,10 @@ not give it keyboard focus automatically.
   include paths bindgen needs on this system.
 - The HTML shell provides the `#canvas` element that raylib expects, disables
   browser scrolling/shortcut interference for the game keys, and uses
-  `image-rendering: pixelated` so the integer-scaled pixel art stays crisp.
+  `image-rendering: pixelated` so the integer-scaled pixel art stays crisp. Its
+  favicon is `assets/icon.png`, copied into the bundle by the build script.
+  The same jelly icon is generated for desktop and Android by
+  `scripts/generate-icons.py`.
 - The canvas fills the available viewport. The game keeps the same 368×448 base
   layout, choosing a larger integer upscale on bigger screens while still
   capping the visible world at roughly 15 cells per axis.

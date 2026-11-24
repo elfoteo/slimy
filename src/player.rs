@@ -314,6 +314,18 @@ impl Player {
             }
         }
 
+        self.update_visuals(dt);
+    }
+
+    /// Advance only the jelly's pose springs and blink timers, leaving its
+    /// slide state untouched. The level-clear pause uses this so a jelly that
+    /// just landed relaxes out of its impact squash instead of freezing in a
+    /// crouch that reads as a death pose.
+    pub fn settle_visuals(&mut self, dt: f32) {
+        self.update_visuals(dt);
+    }
+
+    fn update_visuals(&mut self, dt: f32) {
         let off_t = if self.state == JellyState::Dash {
             DASH_OFFSET
         } else {
@@ -655,6 +667,34 @@ mod tests {
         }
         assert!(spring.x.abs() < 0.01);
         assert!(spring.v.abs() < 0.01);
+    }
+
+    #[test]
+    fn settling_relaxes_the_landing_squash_without_sliding() {
+        let grid = corridor();
+        let mut player = Player::new((1, 1), &grid);
+
+        player.press(Direction::Right, &grid);
+        player.update(0.1);
+        for _ in 0..60 {
+            player.update(1.0 / 60.0);
+            if !player.is_moving() {
+                break;
+            }
+        }
+        assert!(!player.is_moving());
+        assert!(player.s_py.x < -0.1, "landing should squash the jelly");
+
+        let pos = player.pos();
+        let cell = player.cell();
+        for _ in 0..60 {
+            player.settle_visuals(1.0 / 60.0);
+        }
+
+        assert!(player.s_py.x.abs() < 0.05);
+        assert_eq!(player.pos(), pos);
+        assert_eq!(player.cell(), cell);
+        assert!(!player.is_moving());
     }
 
     #[test]

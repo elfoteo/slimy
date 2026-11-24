@@ -8,6 +8,7 @@
 
     <application
         android:label="Slimy"
+        android:icon="@mipmap/ic_launcher"
         android:hasCode="false"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
 

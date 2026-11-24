@@ -13,11 +13,11 @@ use crate::render::Vec2;
 use crate::spikes::Spikes;
 
 /// Size of the face grid used to grow the polyomino.
-const FACE_WIDTH: usize = 6;
-const FACE_HEIGHT: usize = 5;
+const FACE_WIDTH: usize = 5;
+const FACE_HEIGHT: usize = 4;
 
 /// Number of faces carved into a fully grown level.
-const FACES_PER_LEVEL: usize = 20;
+const FACES_PER_LEVEL: usize = 14;
 
 /// Face grid used for each level. Early levels grow inside a small patch of
 /// slots, so their rooms sit close together instead of sprawling across the
@@ -25,8 +25,8 @@ const FACES_PER_LEVEL: usize = 20;
 fn face_grid_for_level(number: u32) -> (usize, usize) {
     match number {
         1 => (3, 3),
-        2 => (4, 4),
-        3 => (5, 4),
+        2 => (4, 3),
+        3 => (4, 4),
         _ => (FACE_WIDTH, FACE_HEIGHT),
     }
 }
@@ -35,7 +35,7 @@ fn face_grid_for_level(number: u32) -> (usize, usize) {
 /// the whole maze fits on screen; later levels ramp up to the full grid.
 fn faces_for_level(number: u32) -> usize {
     let (width, height) = face_grid_for_level(number);
-    (6 + number.saturating_sub(1) as usize * 4)
+    (6 + number.saturating_sub(1) as usize * 3)
         .min(FACES_PER_LEVEL)
         .min(width * height)
 }
@@ -2205,9 +2205,9 @@ mod tests {
 
         assert!(slots(1) < slots(2));
         assert!(slots(2) < slots(3));
-        assert!(slots(3) < slots(4));
+        assert!(slots(3) <= slots(4));
         assert_eq!(faces_for_level(1), 6);
-        assert_eq!(faces_for_level(5), FACES_PER_LEVEL);
+        assert_eq!(faces_for_level(4), FACES_PER_LEVEL);
 
         assert!(wanted_coins(1) < wanted_coins(5));
         assert!(wanted_spikes(1) < wanted_spikes(5));
@@ -2229,9 +2229,10 @@ mod tests {
             nodes
         );
 
-        let room_hues: HashSet<Hue> = (0..=FACE_WIDTH)
+        let (face_width, face_height) = face_grid_for_level(1);
+        let room_hues: HashSet<Hue> = (0..=face_width)
             .flat_map(|x| {
-                (0..=FACE_HEIGHT).map(move |y| hue_for_generation_node((x as i32, y as i32)))
+                (0..=face_height).map(move |y| hue_for_generation_node((x as i32, y as i32)))
             })
             .collect();
         assert!(level.node_hues.values().all(|hue| room_hues.contains(hue)));

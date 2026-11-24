@@ -71,6 +71,11 @@ The signing key is generated on first build at `target/android/debug.keystore`
 - Death freezes the world immediately, then fades the playfield to plain black
   over half a second and shows a hue-tinted retry prompt. The HUD stays above
   the wash, and the overlay state survives rotation.
+- The launcher icon is the idle jelly from `src/player.rs`. Density-specific
+  PNGs live under `android/res/mipmap-*`; API 26+ uses an adaptive icon whose
+  layers are compiled from the same source. All of them, plus the desktop and
+  web icons, come from `python3 scripts/generate-icons.py`. The build script
+  compiles `android/res` with `aapt2` and links it into the APK.
 - `android/export.map` is passed as a linker version script because Rust's
   default `cdylib` version script would otherwise hide
   `ANativeActivity_onCreate`, which `NativeActivity` looks up with `dlsym`.

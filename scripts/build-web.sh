@@ -45,6 +45,7 @@ cargo build --release --target "$TARGET" --bin slimy
 OUT="$ROOT/target/web"
 mkdir -p "$OUT"
 cp "$ROOT/web/index.html" "$OUT/index.html"
+cp "$ROOT/assets/icon.png" "$OUT/icon.png"
 cp "$ROOT/target/$TARGET/release/slimy.js" "$OUT/slimy.js"
 cp "$ROOT/target/$TARGET/release/slimy.wasm" "$OUT/slimy.wasm"
 

@@ -92,10 +92,12 @@ struct HudLayout {
     panel_min_width: i32,
 }
 
-/// Measured once per frame so the top HUD strip can grow tall enough for the
-/// lesson text without turning it into a centred popup.
+/// Measured once per frame so the HUD strip can grow tall enough for the lesson
+/// text without turning it into a centred popup. Landscape hints sit beside the
+/// title; portrait hints wrap across the full width below the HUD rows.
 struct TutorialHudLayout {
     x: i32,
+    y: i32,
     body_font: i32,
     line_height: i32,
     lines: Vec<String>,
@@ -193,6 +195,12 @@ pub fn run() {
     let (mut rl, thread) = builder.build();
     #[cfg(not(target_os = "android"))]
     rl.set_window_min_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    #[cfg(all(not(target_os = "android"), not(target_os = "emscripten")))]
+    {
+        let icon = Image::load_image_from_mem(".png", include_bytes!("../assets/icon.png"))
+            .expect("bundled window icon is a valid PNG");
+        rl.set_window_icon(icon);
+    }
     rl.set_target_fps(60);
 
     let mut upscale = MIN_UPSCALE;
@@ -391,6 +399,10 @@ pub fn run() {
                 }
             } else if clear_timer > 0.0 {
                 clear_timer -= dt;
+                // Hazards stay frozen, but the jelly must keep relaxing after
+                // the landing that collected the last coin; otherwise its
+                // squash spring freezes and it looks like a death pose.
+                player.settle_visuals(dt);
                 if clear_timer <= 0.0 {
                     clear_timer = 0.0;
                     match mode {
@@ -518,7 +530,7 @@ pub fn run() {
             let tutorial_hud = match mode {
                 Screen::Tutorial(index) => {
                     let ui = RaylibRenderer::new(&mut d);
-                    tutorial_hud_layout(&ui, &hud, index, left_panel_width, screen.x as i32)
+                    tutorial_hud_layout(&ui, &hud, index, left_panel_width, screen)
                 }
                 _ => None,
             };
@@ -570,7 +582,7 @@ pub fn run() {
                     level.spikes.draw(r, &level.grid, time, hue);
                     level.puffers.draw(r, &level.grid, hue);
                     level.grates.draw(r, &level.grid, hue);
-                    level.darts.draw(r, &level.grid, hue, time);
+                    level.darts.draw(r, &level.grid, &level.puffers, hue, time);
                     level.effects.draw(r, hue);
                 });
             }
@@ -651,7 +663,7 @@ pub fn run() {
                 hue.tint(PALETTE.hud_seed),
             );
             if let Some(layout) = &tutorial_hud {
-                draw_tutorial_hud(&mut ui, &hud, layout);
+                draw_tutorial_hud(&mut ui, layout);
             }
         }
     }
@@ -843,25 +855,38 @@ fn wrap_text(d: &dyn Renderer, text: &str, font: i32, max_width: i32) -> Vec<Str
     lines
 }
 
-/// Measures the persistent hint strip beside the lesson title in the top HUD
-/// row. It uses the free width on the right, so the strip only grows as tall as
-/// the wrapped hint needs.
+/// Measures the persistent lesson hint. Landscape uses the free width beside
+/// the title; portrait has too little room there, so the hint wraps across the
+/// whole screen below the title and coin rows. Either way the HUD plate grows
+/// only as tall as the wrapped hint needs.
 fn tutorial_hud_layout(
     d: &dyn Renderer,
     hud: &HudLayout,
     index: usize,
     left_width: i32,
-    screen_width: i32,
+    screen: Vec2,
 ) -> Option<TutorialHudLayout> {
     let lesson = tutorial::get(index)?;
-    let x = left_width + hud.margin;
-    let max_width = (screen_width - x - hud.margin).max(1);
     let body_font = hud.seed_font.max(11);
-    let lines = wrap_text(d, lesson.hint, body_font, max_width);
     let line_height = body_font + 3;
-    let height = (hud.score_y + lines.len() as i32 * line_height + hud.margin).max(hud.panel_height);
+    let screen_width = screen.x as i32;
+
+    let (x, y, max_width) = if screen.y > screen.x {
+        (
+            hud.margin,
+            hud.panel_height + hud.margin / 2,
+            screen_width - 2 * hud.margin,
+        )
+    } else {
+        let x = left_width + hud.margin;
+        (x, hud.score_y, screen_width - x - hud.margin)
+    };
+    let max_width = max_width.max(1);
+    let lines = wrap_text(d, lesson.hint, body_font, max_width);
+    let height = (y + lines.len() as i32 * line_height + hud.margin).max(hud.panel_height);
     Some(TutorialHudLayout {
         x,
+        y,
         body_font,
         line_height,
         lines,
@@ -869,12 +894,12 @@ fn tutorial_hud_layout(
     })
 }
 
-/// Draws the lesson hint into the top HUD strip. The title lives in the
-/// score slot on the left; pure white keeps the hint readable on the black
-/// plate, and it never fades like the old popup.
-fn draw_tutorial_hud(d: &mut dyn Renderer, hud: &HudLayout, layout: &TutorialHudLayout) {
+/// Draws the lesson hint into the HUD strip. The title lives in the score slot
+/// on the left; pure white keeps the hint readable on the black plate, and it
+/// never fades like the old popup.
+fn draw_tutorial_hud(d: &mut dyn Renderer, layout: &TutorialHudLayout) {
     let ink = render::Color::new(255, 255, 255, 255);
-    let mut y = hud.score_y as f32;
+    let mut y = layout.y as f32;
     for line in &layout.lines {
         d.text(line, layout.x as f32, y, layout.body_font, ink);
         y += layout.line_height as f32;
@@ -1130,6 +1155,14 @@ impl TouchInput {
 mod tests {
     use super::*;
 
+    #[test]
+    fn bundled_icon_decodes_as_a_square_png() {
+        let icon = Image::load_image_from_mem(".png", include_bytes!("../assets/icon.png"))
+            .expect("bundled window icon is a valid PNG");
+        assert_eq!(icon.width(), 64);
+        assert_eq!(icon.height(), 64);
+    }
+
     struct TestRenderer;
 
     impl Renderer for TestRenderer {
@@ -1156,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn tutorial_hint_fits_in_the_top_strip() {
+    fn landscape_tutorial_hint_fits_beside_the_title() {
         let hud = HudLayout::new(MIN_UPSCALE);
         // The hint strip starts after the longest lesson title in the score slot.
         let left_width = hud.panel_min_width.max(
@@ -1168,11 +1201,13 @@ mod tests {
                 .max()
                 .expect("tutorial has lessons"),
         );
-        let layout = tutorial_hud_layout(&TestRenderer, &hud, 1, left_width, MIN_WINDOW_WIDTH)
+        let screen = Vec2::new(MIN_WINDOW_HEIGHT as f32, MIN_WINDOW_WIDTH as f32);
+        let layout = tutorial_hud_layout(&TestRenderer, &hud, 1, left_width, screen)
             .expect("tutorial lesson 1 has a HUD layout");
-        let max_width = MIN_WINDOW_WIDTH - layout.x - hud.margin;
+        let max_width = screen.x as i32 - layout.x - hud.margin;
 
         assert!(layout.x > left_width);
+        assert_eq!(layout.y, hud.score_y);
         assert!(!layout.lines.is_empty());
         assert!(
             layout
@@ -1180,7 +1215,33 @@ mod tests {
                 .iter()
                 .all(|line| TestRenderer.measure_text(line, layout.body_font) <= max_width)
         );
-        assert!(layout.height <= MIN_WINDOW_HEIGHT / 3);
+        assert!(layout.height <= screen.y as i32 / 3);
+    }
+
+    #[test]
+    fn portrait_tutorial_hints_wrap_below_the_hud() {
+        let screen = Vec2::new(600.0, 1200.0);
+        let hud = HudLayout::new(choose_upscale(screen, MIN_UPSCALE));
+        let max_width = screen.x as i32 - 2 * hud.margin;
+
+        for index in 0..tutorial::COUNT {
+            // Even a left panel as wide as the screen cannot push the hint
+            // sideways in portrait: it starts at the margin, below the rows.
+            let layout = tutorial_hud_layout(&TestRenderer, &hud, index, screen.x as i32, screen)
+                .expect("every tutorial lesson has a HUD layout");
+
+            assert_eq!(layout.x, hud.margin);
+            assert!(layout.y >= hud.panel_height);
+            assert!(!layout.lines.is_empty());
+            assert!(
+                layout
+                    .lines
+                    .iter()
+                    .all(|line| { TestRenderer.measure_text(line, layout.body_font) <= max_width }),
+                "lesson {index} hint overflows the portrait screen"
+            );
+            assert!(layout.height <= screen.y as i32 / 3);
+        }
     }
 
     #[test]

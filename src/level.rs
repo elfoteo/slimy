@@ -1806,14 +1806,19 @@ fn select_maze_edges(nodes: &BTreeSet<Point>, all_edges: &[Edge], rng: &mut Rng)
 }
 
 fn find_root(parent: &mut HashMap<Point, Point>, node: Point) -> Point {
-    let parent_node = parent[&node];
-    if parent_node == node {
-        node
-    } else {
-        let root = find_root(parent, parent_node);
-        parent.insert(node, root);
-        root
+    // Iterative path compression: levels can contain hundreds of slide nodes,
+    // so recursive union-find is a real stack-depth risk in embedded builds.
+    let mut root = node;
+    while parent[&root] != root {
+        root = parent[&root];
     }
+    let mut current = node;
+    while parent[&current] != current {
+        let next = parent[&current];
+        parent.insert(current, root);
+        current = next;
+    }
+    root
 }
 
 /// Counts how many already-used corners of a room share a row or column with
@@ -2562,37 +2567,57 @@ fn largest_scc(graph: &HashMap<Point, Vec<(Point, Vec<Point>)>>) -> Vec<Point> {
 }
 
 fn dfs_order(
-    node: Point,
+    start: Point,
     graph: &HashMap<Point, Vec<(Point, Vec<Point>)>>,
     visited: &mut HashSet<Point>,
     order: &mut Vec<Point>,
 ) {
-    visited.insert(node);
+    // Explicit stack mirrors the recursive DFS's edge order without growing
+    // the task stack once per slide-graph node.
+    let mut stack = vec![(start, 0usize)];
+    visited.insert(start);
 
-    if let Some(edges) = graph.get(&node) {
-        for (to, _) in edges {
-            if !visited.contains(to) {
-                dfs_order(*to, graph, visited, order);
-            }
+    while let Some((node, edge_index)) = stack.pop() {
+        let Some(edges) = graph.get(&node) else {
+            order.push(node);
+            continue;
+        };
+
+        let next = edges
+            .iter()
+            .enumerate()
+            .skip(edge_index)
+            .find(|(_, (to, _))| !visited.contains(to))
+            .map(|(index, (to, _))| (index, *to));
+
+        if let Some((index, to)) = next {
+            stack.push((node, index + 1));
+            visited.insert(to);
+            stack.push((to, 0));
+        } else {
+            order.push(node);
         }
     }
-
-    order.push(node);
 }
 
 fn dfs_component(
-    node: Point,
+    start: Point,
     reverse: &HashMap<Point, Vec<Point>>,
     assigned: &mut HashSet<Point>,
     component: &mut Vec<Point>,
 ) {
-    assigned.insert(node);
-    component.push(node);
+    let mut stack = vec![start];
+    assigned.insert(start);
 
-    if let Some(neighbors) = reverse.get(&node) {
-        for &next in neighbors {
-            if !assigned.contains(&next) {
-                dfs_component(next, reverse, assigned, component);
+    while let Some(node) = stack.pop() {
+        component.push(node);
+
+        if let Some(neighbors) = reverse.get(&node) {
+            for &next in neighbors {
+                if !assigned.contains(&next) {
+                    assigned.insert(next);
+                    stack.push(next);
+                }
             }
         }
     }
